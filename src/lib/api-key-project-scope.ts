@@ -45,8 +45,9 @@ export type ApiKeyProjectPathAccess = 'allowed' | 'outside_project_api' | 'proje
  * - `GET /api/v1/projects` and `GET /api/v1/projects/overview`: lists, filtered to the key's projects
  * - `/api/v1/projects/<id>` and below: only for a project in the key's list (404 otherwise, as for
  *   a restricted member, so other projects cannot be probed)
- * - `/api/v1/mcp`: the read-only MCP endpoint (routes/mcp.ts), one path for every tool; its project
- *   tools apply the key's list themselves, and its organization-wide tools (servers) refuse the key
+ * - `/api/v1/mcp`: the MCP endpoint (routes/mcp.ts), one path for every tool; its project tools
+ *   (trigger_deploy too) apply the key's list themselves, and its organization-wide tools (servers)
+ *   refuse the key
  * - anything else (creating a project, servers, databases, organization, dashboard, …): refused
  */
 export function apiKeyProjectPathAccess(

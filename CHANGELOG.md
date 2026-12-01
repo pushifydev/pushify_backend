@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **The MCP server can start a deploy, for API keys with `deployments:write` (backend).** Two tools on `/api/v1/mcp`: `trigger_deploy` (`projectId`, optional `branch`, checked like a project branch) starts a production deploy through the same deploy service as `POST /api/v1/projects/:projectId/deployments` (member and up, plan quotas, paused project), and `get_deploy_status` (`deployments:read`) returns one deployment's status, queue position and whether it finished, failure text masked. `tools/list` now returns only the tools the key may call (its scopes; no `list_servers` for a key limited to projects) instead of every tool, and only `trigger_deploy` is annotated `readOnlyHint: false`. A key without `deployments:write` gets the error result `API key does not have required permissions (deployments:write)`; a key limited to projects can only deploy its own projects. Each deploy counts against the project's hourly deploy limit, shared with the REST deploy routes (`createDeploymentRateLimiter` takes the project from the tool), and is audited as `deployment.created` with source `api`, the key, `metadata.via: "mcp"` and "Triggered deployment via MCP". No commit argument: a manual deploy builds the branch's latest commit. Cancel, rollback and delete stay out of MCP. No migration. Docs: `docs/MCP.md`. Tests: listing by scope and for project-limited keys, the permission error for a read-only key, project limits, the rate limit (shared counter), the audit entry, branch validation and the status output.
+
 ## [0.9.3] - 2026-11-23
 
 ### Added

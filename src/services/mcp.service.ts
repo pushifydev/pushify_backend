@@ -8,19 +8,24 @@ import { serverService } from './server.service';
 import { getProjectLogMasker } from '../workers/log-collector';
 import type { LogMasker } from '../lib/log-masking';
 import { currentApiKeyProjectIds } from '../lib/api-key-project-scope';
+import { validateGitBranch } from '../lib/repo-settings-validate';
+import { enrichDeploymentWithQueue } from '../lib/deploy-queue';
+import { activityService } from './activity.service';
 import { logger } from '../lib/logger';
 import { t, type SupportedLocale } from '../i18n';
 
 /**
- * Read-only MCP tools (routes/mcp.ts). Each tool calls the same service the REST API uses, so the
- * creator's membership, role and restricted-member project list apply unchanged. On top of that:
- * - the key needs the scope the matching REST route asks for (`scopes`, any one of them);
+ * MCP tools (routes/mcp.ts). Each tool calls the same service the REST API uses, so the creator's
+ * membership, role and restricted-member project list apply unchanged. On top of that:
+ * - the key needs the scope the matching REST route asks for (`scopes`, any one of them), and
+ *   `tools/list` only shows the tools the key may call;
  * - a key limited to projects (lib/api-key-project-scope) only sees its projects, and cannot use
  *   organization-wide tools (servers), as on the REST API;
  * - output is a fixed list of fields per tool (never env vars, webhook secrets or run specs), and
  *   every log or free-text deployment field goes through the project's secret masker again.
  *
- * Nothing here writes: deploy, cancel, rollback and delete tools are deliberately absent.
+ * The only write is trigger_deploy (deployments:write, the per-project deploy rate limit, an audit
+ * entry "via MCP"). Cancel, rollback and delete tools are deliberately absent.
  */
 
 export interface McpToolContext {
@@ -29,6 +34,14 @@ export interface McpToolContext {
   /** Comma-separated scopes of the API key making the call (`*` = all) */
   scopes: string;
   locale: SupportedLocale;
+  /** Caller's address and client, recorded on audit entries */
+  ipAddress?: string;
+  userAgent?: string;
+  /**
+   * Counts one deploy against the project's deploy-trigger rate limit (the one the REST deploy
+   * routes use); throws a 429 HTTPException when it is used up.
+   */
+  limitDeployTrigger(projectId: string): Promise<void>;
 }
 
 export interface McpToolResult {
@@ -44,6 +57,8 @@ interface McpTool<S extends z.ZodType = z.ZodType> {
   scopes: ApiKeyScope[];
   /** Organization-wide data: a key limited to projects may not use the tool */
   organizationWide?: boolean;
+  /** Changes something (starts a deploy); every other tool only reads */
+  write?: boolean;
   input: S;
   run(args: z.output<S>, ctx: McpToolContext): Promise<unknown>;
 }
@@ -54,6 +69,9 @@ const DEFAULT_LOG_LINES = 200;
 const MAX_LOG_CHARS = 100_000;
 
 const projectIdField = z.string().uuid().describe('Project id (from list_projects)');
+
+/** A deployment in one of these will not change any more ('running' = live, i.e. succeeded) */
+const FINISHED_STATUSES = ['running', 'failed', 'stopped', 'cancelled'];
 
 // ============ Output shaping ============
 
@@ -316,6 +334,91 @@ const tools: McpTool[] = [
       };
     },
   }),
+  defineTool({
+    name: 'get_deploy_status',
+    title: 'Get deploy status',
+    description:
+      'Status of one deployment, e.g. the one trigger_deploy started: pending (with its queue position), building, deploying, then running (live), failed, stopped or cancelled. `finished` is true once the status will not change any more. Failure reason masked. Requires the deployments:read scope.',
+    scopes: ['deployments:read'],
+    input: z.object({
+      projectId: projectIdField,
+      deploymentId: z.string().uuid().describe('Deployment id (from trigger_deploy or list_deployments)'),
+    }),
+    async run({ projectId, deploymentId }, ctx) {
+      assertProjectInKeyScope(projectId, ctx.locale);
+      const deployment = enrichDeploymentWithQueue(
+        await deploymentService.getById(deploymentId, projectId, ctx.organizationId, ctx.userId, ctx.locale)
+      );
+      const masker = await getProjectLogMasker(projectId);
+      return {
+        ...deploymentSummary(deployment, masker),
+        deployStartedAt: deployment.deployStartedAt,
+        finished: FINISHED_STATUSES.includes(deployment.status),
+        inQueue: deployment.inQueue,
+        queuePosition: deployment.queuePosition,
+        queueMessage: deployment.queueMessage,
+      };
+    },
+  }),
+  defineTool({
+    name: 'trigger_deploy',
+    title: 'Trigger deploy',
+    description:
+      'Start a new production deployment of a project, as the dashboard\'s Deploy button does: builds and deploys the latest commit of `branch` (default: the project\'s branch). Returns the new deployment; follow it with get_deploy_status. Counts against the project\'s hourly deploy limit and is recorded in the audit log. Requires the deployments:write scope.',
+    scopes: ['deployments:write'],
+    write: true,
+    input: z.object({
+      projectId: projectIdField,
+      branch: z
+        .string()
+        .superRefine((value, check) => {
+          const problem = validateGitBranch(value);
+          if (problem) check.addIssue({ code: 'custom', message: problem });
+        })
+        .optional()
+        .describe('Branch to deploy (default: the project\'s branch)'),
+    }),
+    async run({ projectId, branch }, ctx) {
+      assertProjectInKeyScope(projectId, ctx.locale);
+      // Access (member and up) first, so a key cannot use up the deploy limit of a project it
+      // cannot deploy; create() checks it again along with plan quotas and a paused project.
+      await deploymentService.checkProjectAccess(projectId, ctx.organizationId, ctx.userId, ctx.locale, 'member');
+      await ctx.limitDeployTrigger(projectId);
+
+      const deployment = await deploymentService.create(
+        projectId,
+        ctx.organizationId,
+        ctx.userId,
+        { branch },
+        ctx.locale
+      );
+
+      // source 'api' adds the key's id and name (lib/audit); `via` tells MCP apart from REST.
+      await activityService.log({
+        organizationId: ctx.organizationId,
+        userId: ctx.userId,
+        projectId,
+        action: 'deployment.created',
+        description: `Triggered deployment via MCP${deployment.branch ? ` from branch "${deployment.branch}"` : ''}`,
+        metadata: { deploymentId: deployment.id, branch: deployment.branch, trigger: deployment.trigger, via: 'mcp' },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+        source: 'api',
+      });
+
+      return {
+        deployment: {
+          id: deployment.id,
+          status: deployment.status,
+          environment: deployment.environment ?? 'production',
+          trigger: deployment.trigger,
+          branch: deployment.branch,
+          createdAt: deployment.createdAt,
+        },
+        next: 'Call get_deploy_status with this projectId and deployment id until finished is true.',
+      };
+    },
+  }),
 ];
 
 const toolsByName = new Map(tools.map((tool) => [tool.name, tool]));
@@ -332,16 +435,33 @@ function textResult(value: unknown, isError = false): McpToolResult {
 
 export class McpUnknownToolError extends Error {}
 
+function keyHasToolScope(tool: McpTool, scopes: string): boolean {
+  return tool.scopes.some((scope) => hasScope(scopes, scope));
+}
+
+/** Organization-wide tools are closed to a key limited to projects */
+function closedToProjectKey(tool: McpTool): boolean {
+  return !!tool.organizationWide && !!currentApiKeyProjectIds();
+}
+
 export const mcpService = {
-  /** Tool list for `tools/list` (every tool; a call without the scope gets an error result) */
-  listTools() {
-    return tools.map((tool) => ({
-      name: tool.name,
-      title: tool.title,
-      description: tool.description,
-      inputSchema: inputJsonSchema(tool.input),
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    }));
+  /**
+   * Tool list for `tools/list`: only the tools the calling key may use (its scopes, and no
+   * organization-wide tool for a key limited to projects). Calling another one still gets an
+   * error result from callTool.
+   */
+  listTools(scopes: string) {
+    return tools
+      .filter((tool) => keyHasToolScope(tool, scopes) && !closedToProjectKey(tool))
+      .map((tool) => ({
+        name: tool.name,
+        title: tool.title,
+        description: tool.description,
+        inputSchema: inputJsonSchema(tool.input),
+        annotations: tool.write
+          ? { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+          : { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      }));
   },
 
   /**
@@ -352,10 +472,10 @@ export const mcpService = {
     const tool = toolsByName.get(name);
     if (!tool) throw new McpUnknownToolError(`Unknown tool: ${name}`);
 
-    if (!tool.scopes.some((scope) => hasScope(ctx.scopes, scope))) {
+    if (!keyHasToolScope(tool, ctx.scopes)) {
       return textResult(`${t(ctx.locale, 'apiKeys', 'insufficientScope')} (${tool.scopes.join(' or ')})`, true);
     }
-    if (tool.organizationWide && currentApiKeyProjectIds()) {
+    if (closedToProjectKey(tool)) {
       return textResult(t(ctx.locale, 'apiKeys', 'projectScoped'), true);
     }
 
