@@ -265,13 +265,20 @@ export const sensitiveRateLimiter = createRateLimiter({
   message: 'Rate limit exceeded for sensitive operations',
 });
 
-export function createDeploymentRateLimiter() {
+/**
+ * Deploy triggers per project per hour. The project comes from the route (`:projectId` or `:id`);
+ * the MCP trigger_deploy tool passes `projectIdOf` (its project is a tool argument), so a deploy
+ * started there counts against the same per-project limit as one started over REST.
+ */
+export function createDeploymentRateLimiter(
+  projectIdOf: (c: Context) => string | undefined = (c) => c.req.param('projectId') || c.req.param('id')
+) {
   return createRateLimiter({
     namespace: 'deployment',
     windowMs: 60 * 60 * 1000,
     maxRequests: env.RATE_LIMIT_DEPLOY_TRIGGER_MAX,
     keyGenerator: (c) => {
-      const projectId = c.req.param('projectId') || c.req.param('id');
+      const projectId = projectIdOf(c);
       return projectId ? `deployment:${projectId}` : getClientIp(c);
     },
     message: 'Too many deployments, please wait before triggering another',

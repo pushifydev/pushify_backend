@@ -1,18 +1,20 @@
 import { Hono, type Context } from 'hono';
 import { apiKeyAuthMiddleware } from '../middleware/apikey-auth';
 import { mcpService, McpUnknownToolError } from '../services/mcp.service';
+import { createDeploymentRateLimiter } from '../middleware/rate-limit';
 import { readRunningVersion } from '../lib/platform-version';
 import { env } from '../config/env';
 import type { AppEnv } from '../types';
 
 /**
- * Read-only MCP server (Model Context Protocol), Streamable HTTP transport, stateless: every
- * JSON-RPC message is one POST answered with plain JSON. There is no server-initiated stream
- * (GET) and no session to end (DELETE), so both answer 405, as the transport allows.
+ * MCP server (Model Context Protocol), Streamable HTTP transport, stateless: every JSON-RPC
+ * message is one POST answered with plain JSON. There is no server-initiated stream (GET) and no
+ * session to end (DELETE), so both answer 405, as the transport allows.
  *
  * Authentication is an API key only (`Authorization: Bearer pk_live_…` or `X-API-Key`), through
  * apiKeyAuthMiddleware: organization 2FA policy, the key's project list and the plan rate limit
- * apply to every message. Each tool checks the key's scopes itself (services/mcp.service.ts).
+ * apply to every message. Each tool checks the key's scopes itself, and `tools/list` shows only
+ * the tools the key may call (services/mcp.service.ts). Every tool reads, except trigger_deploy.
  *
  * Setup and a Claude Code example: docs/MCP.md.
  */
@@ -97,7 +99,7 @@ mcpRouter.post('/', apiKeyAuthMiddleware, async (c) => {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'pushify', title: 'Pushify', version: readRunningVersion() ?? '0.0.0' },
           instructions:
-            'Read-only access to the Pushify projects, deployments, deployment logs and servers this API key can see. Environment variable values are never returned; logs are masked.',
+            'Access to the Pushify projects, deployments, deployment logs and servers this API key can see. With the deployments:write scope it can also start a deploy (trigger_deploy) and follow it (get_deploy_status); nothing can be cancelled, rolled back or deleted. Environment variable values are never returned; logs are masked.',
         })
       );
     }
@@ -106,7 +108,7 @@ mcpRouter.post('/', apiKeyAuthMiddleware, async (c) => {
       return c.json(rpcResult(id, {}));
 
     case 'tools/list':
-      return c.json(rpcResult(id, { tools: mcpService.listTools() }));
+      return c.json(rpcResult(id, { tools: mcpService.listTools(c.get('apiKey')?.scopes ?? '') }));
 
     case 'tools/call': {
       if (typeof params.name !== 'string') {
@@ -118,6 +120,10 @@ mcpRouter.post('/', apiKeyAuthMiddleware, async (c) => {
           organizationId: c.get('organizationId')!,
           scopes: c.get('apiKey')?.scopes ?? '',
           locale: c.get('locale') || 'en',
+          ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip'),
+          userAgent: c.req.header('user-agent'),
+          // Same per-project counter as POST /projects/:projectId/deployments
+          limitDeployTrigger: (projectId) => createDeploymentRateLimiter(() => projectId)(c, async () => {}),
         });
         return c.json(rpcResult(id, result));
       } catch (error) {

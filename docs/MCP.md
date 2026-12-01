@@ -1,8 +1,9 @@
-# MCP server (read-only)
+# MCP server
 
-Pushify exposes a read-only [Model Context Protocol](https://modelcontextprotocol.io) server so an
-AI agent (Claude Code, Claude Desktop, Cursor, …) can look at your projects, deployments, deploy
-logs and servers. It cannot deploy, cancel, roll back, change or delete anything.
+Pushify exposes a [Model Context Protocol](https://modelcontextprotocol.io) server so an AI agent
+(Claude Code, Claude Desktop, Cursor, …) can look at your projects, deployments, deploy logs and
+servers, and — only with a key that has `deployments:write` — start a deploy and follow it. It
+cannot cancel, roll back, change or delete anything.
 
 - **Endpoint:** `POST https://api.pushify.dev/api/v1/mcp` (self-hosted: `<API_BASE_URL>/api/v1/mcp`)
 - **Transport:** Streamable HTTP, stateless; every message is one `POST` answered with JSON
@@ -19,12 +20,37 @@ logs and servers. It cannot deploy, cancel, roll back, change or delete anything
 | `list_deployments` | recent deployments (`limit` 1–50, default 10): status, trigger, branch, commit, failure reason | `deployments:read` |
 | `get_deployment_logs` | last `lines` (1–1000, default 200) of the `build` or `deploy` log | `deployments:read`, `logs:read` |
 | `list_servers` | status, setup status, size, disk size and disk usage % | `servers:read` |
+| `get_deploy_status` | one deployment: status, queue position while pending, `finished`, failure reason | `deployments:read` |
+| `trigger_deploy` | **writes:** starts a production deploy of `projectId` (optional `branch`, default the project's) and returns the new deployment | `deployments:write` |
+
+`tools/list` only returns the tools the key may call: a read-only key never sees `trigger_deploy`,
+and a key limited to projects never sees `list_servers`. `trigger_deploy` is the only tool
+annotated `readOnlyHint: false`.
+
+## Deploying from an agent
+
+`trigger_deploy` does what `POST /api/v1/projects/:projectId/deployments` does, through the same
+deploy service:
+
+- **Scope:** the key needs `deployments:write`. A key without it (e.g. a read-only key) gets the
+  error result `API key does not have required permissions (deployments:write)` and nothing is
+  deployed. Give `deployments:read` too so the agent can follow the deploy with `get_deploy_status`.
+- **Who may deploy:** the key's creator must be a member (or above) with access to the project;
+  plan quotas, billing and a paused project refuse the deploy as on the dashboard.
+- **Project-limited keys:** only their own projects can be deployed; any other is "not found".
+- **Rate limit:** besides the plan's API rate limit, each deploy counts against the project's
+  hourly deploy limit (`RATE_LIMIT_DEPLOY_TRIGGER_MAX`), shared with the REST deploy routes.
+- **Audit log:** each deploy is recorded as `deployment.created`, source `api`, with the API key's
+  id and name, `metadata.via: "mcp"` and the description "Triggered deployment via MCP …".
+- **Branch, not commit:** the deploy builds the latest commit of the branch. There is no commit
+  argument: a manual deploy does not pin a commit today.
 
 ## What the key is still limited by
 
 The MCP server uses the same checks as the REST API:
 
-- **Scopes:** a tool the key has no scope for returns an error result and reads nothing.
+- **Scopes:** a tool the key has no scope for is not listed, and calling it returns an error result
+  and reads or changes nothing.
 - **Project-limited keys:** only their own projects are listed; any other project is "not found".
   `list_servers` is refused (organization-wide data, as `GET /api/v1/servers` is).
 - **The key's creator:** their role and, for a restricted member, their project list apply.
@@ -38,9 +64,9 @@ The MCP server uses the same checks as the REST API:
 
 ## Setup
 
-1. Create an API key (dashboard, or `POST /api/v1/api-keys`) with only the read scopes you need,
-   e.g. `projects:read,deployments:read,logs:read,servers:read`, and limit it to projects if the
-   agent should only see some of them.
+1. Create an API key (dashboard, or `POST /api/v1/api-keys`) with only the scopes you need, e.g.
+   `projects:read,deployments:read,logs:read,servers:read` to look, plus `deployments:write` if the
+   agent may deploy, and limit it to projects if the agent should only reach some of them.
 2. Add the server to your MCP client.
 
 ### Claude Code
@@ -66,7 +92,9 @@ Or commit a project-level `.mcp.json` that reads the key from the environment (n
 ```
 
 Then ask, for example: "Why did the last deployment of my api project fail?" (uses
-`list_projects` → `list_deployments` → `get_deployment_logs`).
+`list_projects` → `list_deployments` → `get_deployment_logs`), or, with `deployments:write`,
+"Deploy the release branch of my api project and tell me when it is live" (`trigger_deploy` →
+`get_deploy_status`).
 
 ### Check it with curl
 
