@@ -1899,14 +1899,20 @@ export const serverService = {
     ];
 
     // Security-update runs (POST /:serverId/patches/apply and the automatic schedule), recorded on the
-    // audit log by the worker
+    // audit log by the worker, and disk cleanups run by hand (POST /:serverId/cleanup)
     const patchRuns = await db
       .select({ action: activityLogs.action, description: activityLogs.description, metadata: activityLogs.metadata, createdAt: activityLogs.createdAt })
       .from(activityLogs)
       .where(
         and(
           eq(activityLogs.organizationId, organizationId),
-          inArray(activityLogs.action, ['server.patches_applied', 'server.patches_failed', 'server.patches_skipped']),
+          inArray(activityLogs.action, [
+            'server.patches_applied',
+            'server.patches_failed',
+            'server.patches_skipped',
+            'server.disk_cleaned',
+            'server.disk_cleanup_failed',
+          ]),
           sql`${activityLogs.metadata}->>'serverId' = ${serverId}`,
         ),
       )
@@ -1915,7 +1921,8 @@ export const serverService = {
 
     for (const run of patchRuns) {
       const meta = run.metadata as { summary?: unknown; error?: unknown; output?: unknown; trigger?: unknown };
-      const detail = run.action === 'server.patches_applied' ? meta.summary : meta.error;
+      const detail =
+        run.action === 'server.patches_applied' || run.action === 'server.disk_cleaned' ? meta.summary : meta.error;
       lifecycle.push({
         type: run.action.replace(/^server\./, ''),
         at: run.createdAt,

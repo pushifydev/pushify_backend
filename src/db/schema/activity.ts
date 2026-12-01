@@ -65,6 +65,9 @@ export const activityActionEnum = pgEnum('activity_action', [
   'server.patches_failed',
   // A scheduled run that did not happen: a deploy went on for its whole maintenance window
   'server.patches_skipped',
+  // Disk cleanup run by hand (POST /servers/:serverId/cleanup with dryRun: false)
+  'server.disk_cleaned',
+  'server.disk_cleanup_failed',
   // PR preview actions (POST /projects/:projectId/previews/:previewId/redeploy | close)
   'preview.redeployed',
   'preview.closed',

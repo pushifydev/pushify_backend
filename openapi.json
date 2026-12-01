@@ -43,7 +43,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "Enter your JWT access token"
+        "description": "A dashboard JWT access token, or an API key (`pk_live_…`, also accepted as `X-API-Key`).\nAPI keys only reach routes their scopes allow (`*` = every scope); otherwise `403`.\nDeleting a resource (DELETE routes) needs its `:delete` scope, not `:write`; data edits in the database studios stay `databases:write`.\n\nAPI key scopes:\n- `projects:read`: Read project information\n- `projects:write`: Create and update projects\n- `projects:delete`: Delete projects and their volumes, workers, scheduled tasks, notification channels and health checks\n- `deployments:read`: Read deployment information\n- `deployments:write`: Create deployments (trigger deploys)\n- `deployments:cancel`: Cancel running deployments\n- `envvars:read`: Read environment variables\n- `envvars:write`: Create and update environment variables\n- `envvars:delete`: Delete environment variables\n- `domains:read`: Read domain information\n- `domains:write`: Add and update domains\n- `domains:delete`: Remove domains, DNS records and email forwards\n- `servers:read`: View servers and provider catalog\n- `servers:write`: Create, update, and control servers\n- `servers:delete`: Delete servers and server snapshots\n- `databases:read`: View databases, credentials, and backups\n- `databases:write`: Manage databases, connections, and backups\n- `databases:delete`: Delete databases, project connections, and backups\n- `logs:read`: Read deployment and container logs\n- `metrics:read`: Read container metrics"
       }
     },
     "schemas": {
@@ -1861,6 +1861,428 @@
           "targetServerId"
         ]
       },
+      "ProjectExportBundle": {
+        "type": "object",
+        "properties": {
+          "format": {
+            "type": "string",
+            "enum": [
+              "pushify.project/v1"
+            ]
+          },
+          "exportedAt": {
+            "type": "string"
+          },
+          "source": {
+            "type": "object",
+            "properties": {
+              "projectName": {
+                "type": "string"
+              },
+              "apiUrl": {
+                "type": "string",
+                "nullable": true
+              }
+            },
+            "required": [
+              "projectName",
+              "apiUrl"
+            ]
+          },
+          "project": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "description": {
+                "type": "string",
+                "nullable": true
+              },
+              "gitRepoUrl": {
+                "type": "string",
+                "nullable": true
+              },
+              "gitBranch": {
+                "type": "string",
+                "nullable": true
+              },
+              "stagingBranch": {
+                "type": "string",
+                "nullable": true
+              },
+              "gitProvider": {
+                "type": "string",
+                "nullable": true
+              },
+              "installCommand": {
+                "type": "string",
+                "nullable": true
+              },
+              "buildCommand": {
+                "type": "string",
+                "nullable": true
+              },
+              "startCommand": {
+                "type": "string",
+                "nullable": true
+              },
+              "outputDirectory": {
+                "type": "string",
+                "nullable": true
+              },
+              "rootDirectory": {
+                "type": "string",
+                "nullable": true
+              },
+              "dockerfilePath": {
+                "type": "string",
+                "nullable": true
+              },
+              "dockerImage": {
+                "type": "string",
+                "nullable": true
+              },
+              "composePath": {
+                "type": "string",
+                "nullable": true
+              },
+              "composeService": {
+                "type": "string",
+                "nullable": true
+              },
+              "composePort": {
+                "type": "integer",
+                "nullable": true
+              },
+              "composePullPolicy": {
+                "type": "string",
+                "enum": [
+                  "always",
+                  "missing"
+                ]
+              },
+              "port": {
+                "type": "integer",
+                "nullable": true
+              },
+              "autoDeploy": {
+                "type": "boolean"
+              },
+              "replicas": {
+                "type": "integer"
+              },
+              "autoscaleEnabled": {
+                "type": "boolean"
+              },
+              "autoscaleMin": {
+                "type": "integer"
+              },
+              "autoscaleMax": {
+                "type": "integer"
+              },
+              "autoscaleObserveOnly": {
+                "type": "boolean"
+              },
+              "sleepEnabled": {
+                "type": "boolean"
+              },
+              "sleepAfterMinutes": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "description",
+              "gitRepoUrl",
+              "gitBranch",
+              "stagingBranch",
+              "gitProvider",
+              "installCommand",
+              "buildCommand",
+              "startCommand",
+              "outputDirectory",
+              "rootDirectory",
+              "dockerfilePath",
+              "dockerImage",
+              "composePath",
+              "composeService",
+              "composePort",
+              "composePullPolicy",
+              "port",
+              "autoDeploy",
+              "replicas",
+              "autoscaleEnabled",
+              "autoscaleMin",
+              "autoscaleMax",
+              "autoscaleObserveOnly",
+              "sleepEnabled",
+              "sleepAfterMinutes"
+            ]
+          },
+          "secrets": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "excluded",
+                  "encrypted"
+                ]
+              },
+              "algorithm": {
+                "type": "string",
+                "enum": [
+                  "scrypt-aes-256-gcm"
+                ]
+              },
+              "salt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "envVars": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "environment": {
+                  "type": "string",
+                  "enum": [
+                    "production",
+                    "staging",
+                    "development",
+                    "preview"
+                  ]
+                },
+                "isSecret": {
+                  "type": "boolean"
+                },
+                "locked": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "type": "string",
+                  "nullable": true
+                },
+                "valueEncrypted": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "environment",
+                "isSecret",
+                "locked",
+                "value"
+              ]
+            }
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "domain": {
+                  "type": "string"
+                },
+                "isPrimary": {
+                  "type": "boolean"
+                },
+                "environment": {
+                  "type": "string"
+                },
+                "nginxSettings": {
+                  "type": "object",
+                  "nullable": true,
+                  "additionalProperties": {
+                    "nullable": true
+                  }
+                }
+              },
+              "required": [
+                "domain",
+                "isPrimary",
+                "environment",
+                "nginxSettings"
+              ]
+            }
+          },
+          "scheduledTasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "command",
+                    "http"
+                  ]
+                },
+                "schedule": {
+                  "type": "string"
+                },
+                "timezone": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string",
+                  "nullable": true
+                },
+                "httpUrl": {
+                  "type": "string",
+                  "nullable": true
+                },
+                "timeoutSeconds": {
+                  "type": "integer"
+                },
+                "enabled": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "schedule",
+                "timezone",
+                "command",
+                "httpUrl",
+                "timeoutSeconds",
+                "enabled"
+              ]
+            }
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "enabled": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "name",
+                "command",
+                "enabled"
+              ]
+            }
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "containerPath": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "containerPath"
+              ]
+            }
+          },
+          "databases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                },
+                "envVarName": {
+                  "type": "string"
+                },
+                "dataMigration": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "envVarName",
+                "dataMigration"
+              ]
+            }
+          }
+        },
+        "required": [
+          "format",
+          "exportedAt",
+          "source",
+          "project",
+          "secrets",
+          "envVars",
+          "domains",
+          "scheduledTasks",
+          "workers",
+          "volumes",
+          "databases"
+        ]
+      },
+      "ExportProject": {
+        "type": "object",
+        "properties": {
+          "passphrase": {
+            "type": "string",
+            "minLength": 12,
+            "maxLength": 1024,
+            "description": "Encrypt secret variables with it; without it they are left out"
+          }
+        }
+      },
+      "ImportProject": {
+        "type": "object",
+        "properties": {
+          "bundle": {
+            "$ref": "#/components/schemas/ProjectExportBundle"
+          },
+          "passphrase": {
+            "type": "string",
+            "maxLength": 1024
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Defaults to the exported name"
+          },
+          "serverId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "bundle"
+        ]
+      },
       "EnvVar": {
         "type": "object",
         "properties": {
@@ -2718,6 +3140,8 @@
               "server.patches_applied",
               "server.patches_failed",
               "server.patches_skipped",
+              "server.disk_cleaned",
+              "server.disk_cleanup_failed",
               "preview.redeployed",
               "preview.closed",
               "log_drain.created",
@@ -2972,6 +3396,181 @@
         "required": [
           "autoPatch"
         ]
+      },
+      "ServerDiskCleanup": {
+        "type": "object",
+        "properties": {
+          "serverId": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "usedPercentBefore": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Root filesystem use when the call started; null when unreadable"
+          },
+          "usedPercentAfter": {
+            "type": "integer",
+            "nullable": true,
+            "description": "After the cleanup; null on a dry run"
+          },
+          "preview": {
+            "$ref": "#/components/schemas/ServerDiskCleanupPreview"
+          },
+          "result": {
+            "$ref": "#/components/schemas/ServerDiskCleanupResult"
+          }
+        },
+        "required": [
+          "serverId",
+          "dryRun",
+          "usedPercentBefore",
+          "usedPercentAfter",
+          "preview",
+          "result"
+        ]
+      },
+      "ServerDiskCleanupPreview": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "deadContainers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "sizeBytes": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "sizeBytes"
+              ]
+            },
+            "description": "Dead `pushify-*` app containers. Stopped (sleeping) apps, databases and compose stacks are never listed"
+          },
+          "oldImages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "sizeBytes": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "ref",
+                "id",
+                "sizeBytes"
+              ]
+            },
+            "description": "Project image tags beyond the newest 5 per project; never `latest` nor an image a container uses"
+          },
+          "danglingImages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "sizeBytes": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "id",
+                "sizeBytes"
+              ]
+            },
+            "description": "Untagged images no container uses"
+          },
+          "buildCacheBytes": {
+            "type": "integer",
+            "description": "Unused build cache, all of which is removed"
+          },
+          "estimatedFreedBytes": {
+            "type": "integer",
+            "description": "Upper bound: image sizes include layers shared with images that stay"
+          }
+        },
+        "required": [
+          "deadContainers",
+          "oldImages",
+          "danglingImages",
+          "buildCacheBytes",
+          "estimatedFreedBytes"
+        ],
+        "description": "Dry run only"
+      },
+      "ServerDiskCleanupResult": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "freedBytes": {
+            "type": "integer"
+          },
+          "removedImages": {
+            "type": "integer",
+            "description": "Old project image tags removed"
+          },
+          "removedContainers": {
+            "type": "integer",
+            "description": "Dead Pushify app containers removed"
+          },
+          "usage": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "string"
+                },
+                "bytes": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "type",
+                "size",
+                "bytes"
+              ]
+            },
+            "description": "`docker system df` after the cleanup, largest first"
+          }
+        },
+        "required": [
+          "freedBytes",
+          "removedImages",
+          "removedContainers",
+          "usage"
+        ],
+        "description": "Real run only"
+      },
+      "ServerDiskCleanupRequest": {
+        "type": "object",
+        "properties": {
+          "dryRun": {
+            "type": "boolean",
+            "example": true,
+            "description": "Left out or true: only report what would be removed. false: run the cleanup"
+          }
+        }
       },
       "GitHubStatus": {
         "type": "object",
@@ -4617,7 +5216,7 @@
           "Projects"
         ],
         "summary": "Delete project",
-        "description": "Delete a project (soft delete)",
+        "description": "Delete a project (soft delete). An API key needs the `projects:delete` scope.",
         "security": [
           {
             "bearerAuth": []
@@ -4863,6 +5462,194 @@
           },
           "409": {
             "description": "A check blocks the move; the message lists why"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/export": {
+      "post": {
+        "tags": [
+          "Projects"
+        ],
+        "summary": "Export a project to move it to another Pushify instance",
+        "description": "Returns a portable bundle of the project settings: build/start and compose settings, environment variables, custom domains, scheduled tasks, workers and volume mounts. Ids, servers, the webhook secret and auto-generated subdomains are not included, nor volume or database data: linked databases are listed with the backup and import endpoints that move their data. Secret variables are left out unless a passphrase is given (owner/admin only); then they are encrypted with it. Import the bundle with POST /projects/import on the other instance.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "projectId",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExportProject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The bundle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectExportBundle"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/import": {
+      "post": {
+        "tags": [
+          "Projects"
+        ],
+        "summary": "Create a project from an exported bundle",
+        "description": "Creates a new project in the current organization from a bundle made by POST /projects/{projectId}/export (on this or another Pushify instance). What this instance refuses (a domain already taken, a plan limit, a secret without passphrase) is listed in `skipped`; a wrong passphrase stops the import before anything is created.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportProject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Project created; deploy it to start it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "project": {
+                          "$ref": "#/components/schemas/Project"
+                        },
+                        "imported": {
+                          "type": "object",
+                          "properties": {
+                            "envVars": {
+                              "type": "number"
+                            },
+                            "domains": {
+                              "type": "number"
+                            },
+                            "scheduledTasks": {
+                              "type": "number"
+                            },
+                            "workers": {
+                              "type": "number"
+                            },
+                            "volumes": {
+                              "type": "number"
+                            }
+                          },
+                          "required": [
+                            "envVars",
+                            "domains",
+                            "scheduledTasks",
+                            "workers",
+                            "volumes"
+                          ]
+                        },
+                        "skipped": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "name",
+                              "reason"
+                            ]
+                          }
+                        },
+                        "databases": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "name": {
+                                "type": "string"
+                              },
+                              "type": {
+                                "type": "string"
+                              },
+                              "envVarName": {
+                                "type": "string"
+                              },
+                              "dataMigration": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "name",
+                              "type",
+                              "envVarName",
+                              "dataMigration"
+                            ]
+                          }
+                        }
+                      },
+                      "required": [
+                        "project",
+                        "imported",
+                        "skipped",
+                        "databases"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "message"
+                  ]
+                }
+              }
+            }
           }
         }
       }
@@ -5169,7 +5956,7 @@
           "Environment Variables"
         ],
         "summary": "Delete environment variable",
-        "description": "Delete an environment variable",
+        "description": "Delete an environment variable. An API key needs the `envvars:delete` scope.",
         "security": [
           {
             "bearerAuth": []
@@ -5495,7 +6282,7 @@
           "Domains"
         ],
         "summary": "Remove domain",
-        "description": "Remove a domain from a project",
+        "description": "Remove a domain from a project. An API key needs the `domains:delete` scope.",
         "security": [
           {
             "bearerAuth": []
@@ -6664,6 +7451,73 @@
           },
           "503": {
             "description": "Turning it on needs background jobs (Redis)"
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{serverId}/cleanup": {
+      "post": {
+        "tags": [
+          "Servers"
+        ],
+        "summary": "Free disk space on a server (dry run by default)",
+        "description": "Owner/admin only; managed and connected (BYOS) servers. Runs the cleanup a deploy runs when the disk is full: all unused build cache, dangling images no container uses, project images beyond the newest 5 per project (never `latest` or one a container uses) and dead `pushify-*` app containers. Running and stopped containers, databases, compose stacks, volumes and tagged non-Pushify images are never touched. Without a body, or with `dryRun: true`, nothing is removed and the response lists what would be. `dryRun: false` runs it under the server's disk cleanup lock (409 DISK_CLEANUP_IN_PROGRESS) and not while a deploy on the server is pending, building or deploying (409 DEPLOY_IN_PROGRESS); the run goes to the audit log and the server timeline.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "serverId",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerDiskCleanupRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Dry run: what would be removed. Real run: what was freed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ServerDiskCleanup"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "message"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "SERVER_NOT_READY or SSH_UNAVAILABLE"
+          },
+          "409": {
+            "description": "DISK_CLEANUP_IN_PROGRESS or DEPLOY_IN_PROGRESS (real run only)"
+          },
+          "502": {
+            "description": "SSH_ERROR or DISK_CLEANUP_FAILED: the server could not be read or cleaned"
           }
         }
       }

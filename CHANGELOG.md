@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-01
+
+### Added
+- **Free disk space on a server by hand, with a dry run first (backend).** On a connected (BYOS) server nothing cleaned the disk until a deploy found it full: the hourly cleanup only runs on managed servers, and BYOS servers cannot be resized. `POST /api/v1/servers/:serverId/cleanup` (owner/admin, `servers:write` on an API key, managed and BYOS servers, in the OpenAPI document) runs the same cleanup a deploy runs when the disk guard trips (`lib/deploy-disk-cleanup.ts`): all unused build cache, dangling images no container uses, project images beyond the newest 5 per project (never `latest` or one a container uses) and dead `pushify-*` app containers. Running and stopped containers (a sleeping app is a stopped container), databases, compose stacks, volumes and tagged non-Pushify images are never touched. Without a body, or with `dryRun: true`, a read-only preview (`previewDeployDiskCleanup`, same selection, no `rm`/`rmi`/`prune`) returns what would be removed and `estimatedFreedBytes` (an upper bound: image sizes include shared layers) and changes nothing; it is not audited. `dryRun: false` takes the server's disk cleanup lock (409 `DISK_CLEANUP_IN_PROGRESS`), refuses while a deploy on the server is pending, building or deploying (409 `DEPLOY_IN_PROGRESS`), and returns the disk use before and after (`usedPercentBefore` / `usedPercentAfter`) with what was freed and removed. It is audited as `server.disk_cleaned` or `server.disk_cleanup_failed` (migration 0099, enum values only) and shown on `GET /servers/:serverId/timeline` as `disk_cleaned` / `disk_cleanup_failed` (with the security-update runs, last 10). An unreachable server answers 502 `SSH_ERROR`; a cleanup that gave no result 502 `DISK_CLEANUP_FAILED`. The deploy-time cleanup itself is unchanged. The dashboard button comes in a separate frontend PR. Contract: `docs/api-contracts.md` section 10. Tests: the preview against a fake `docker` (only reads; same containers as the cleanup; volumes never counted), the estimate, the route's dry-run default, roles, scope, lock, deploy check, failures, audit and the OpenAPI document.
+
 ## [0.9.3] - 2026-11-23
 
 ### Added

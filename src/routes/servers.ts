@@ -9,11 +9,15 @@ import { acquireServerPatchLock, releaseServerPatchLock } from '../lib/server-pa
 import {
   AUTO_PATCH_SCHEDULES,
   AUTO_PATCH_WINDOW_MINUTES,
+  hasDeployInProgress,
   removeServerAutoPatchSchedule,
   syncServerAutoPatchSchedule,
   toAutoPatchSettings,
   type AutoPatchSettings,
 } from '../lib/server-auto-patch';
+import { previewDeployDiskCleanup, runDeployDiskCleanup, summarizeDiskCleanup } from '../lib/deploy-disk-cleanup';
+import { acquireServerDiskCleanupLock, releaseServerDiskCleanupLock } from '../lib/server-disk-cleanup-lock';
+import { checkServerDiskSpace } from '../lib/server-disk-check';
 import { activityService } from '../services/activity.service';
 import { metricsRepository } from '../repositories/metrics.repository';
 import { serverService } from '../services/server.service';
@@ -402,6 +406,241 @@ serverRouter.openapi(updateAutoPatchRoute, async (c) => {
     },
     200
   );
+});
+
+// ============ Disk cleanup by hand ============
+
+const ServerDiskCleanupRequestSchema = z
+  .object({
+    dryRun: z.boolean().optional().openapi({
+      example: true,
+      description: 'Left out or true: only report what would be removed. false: run the cleanup',
+    }),
+  })
+  .openapi('ServerDiskCleanupRequest');
+
+const ServerDiskCleanupPreviewSchema = z
+  .object({
+    deadContainers: z.array(z.object({ name: z.string(), sizeBytes: z.number().int() })).openapi({
+      description: 'Dead `pushify-*` app containers. Stopped (sleeping) apps, databases and compose stacks are never listed',
+    }),
+    oldImages: z.array(z.object({ ref: z.string(), id: z.string(), sizeBytes: z.number().int() })).openapi({
+      description: 'Project image tags beyond the newest 5 per project; never `latest` nor an image a container uses',
+    }),
+    danglingImages: z.array(z.object({ id: z.string(), sizeBytes: z.number().int() })).openapi({
+      description: 'Untagged images no container uses',
+    }),
+    buildCacheBytes: z.number().int().openapi({ description: 'Unused build cache, all of which is removed' }),
+    estimatedFreedBytes: z.number().int().openapi({
+      description: 'Upper bound: image sizes include layers shared with images that stay',
+    }),
+  })
+  .openapi('ServerDiskCleanupPreview');
+
+const ServerDiskCleanupResultSchema = z
+  .object({
+    freedBytes: z.number().int(),
+    removedImages: z.number().int().openapi({ description: 'Old project image tags removed' }),
+    removedContainers: z.number().int().openapi({ description: 'Dead Pushify app containers removed' }),
+    usage: z
+      .array(z.object({ type: z.string(), size: z.string(), bytes: z.number().int() }))
+      .openapi({ description: '`docker system df` after the cleanup, largest first' }),
+  })
+  .openapi('ServerDiskCleanupResult');
+
+const ServerDiskCleanupSchema = z
+  .object({
+    serverId: z.string(),
+    dryRun: z.boolean(),
+    usedPercentBefore: z.number().int().nullable().openapi({ description: 'Root filesystem use when the call started; null when unreadable' }),
+    usedPercentAfter: z.number().int().nullable().openapi({ description: 'After the cleanup; null on a dry run' }),
+    preview: ServerDiskCleanupPreviewSchema.nullable().openapi({ description: 'Dry run only' }),
+    result: ServerDiskCleanupResultSchema.nullable().openapi({ description: 'Real run only' }),
+  })
+  .openapi('ServerDiskCleanup');
+
+const serverDiskCleanupRoute = createRoute({
+  method: 'post',
+  path: '/{serverId}/cleanup',
+  tags: ['Servers'],
+  summary: 'Free disk space on a server (dry run by default)',
+  description:
+    'Owner/admin only; managed and connected (BYOS) servers. Runs the cleanup a deploy runs when the disk is full: ' +
+    'all unused build cache, dangling images no container uses, project images beyond the newest 5 per project ' +
+    '(never `latest` or one a container uses) and dead `pushify-*` app containers. Running and stopped containers, ' +
+    'databases, compose stacks, volumes and tagged non-Pushify images are never touched. Without a body, or with ' +
+    '`dryRun: true`, nothing is removed and the response lists what would be. `dryRun: false` runs it under the ' +
+    "server's disk cleanup lock (409 DISK_CLEANUP_IN_PROGRESS) and not while a deploy on the server is pending, " +
+    'building or deploying (409 DEPLOY_IN_PROGRESS); the run goes to the audit log and the server timeline.',
+  security: [{ bearerAuth: [] }],
+  request: {
+    params: z.object({ serverId: z.string().uuid() }),
+    body: { content: { 'application/json': { schema: ServerDiskCleanupRequestSchema } } },
+  },
+  responses: {
+    200: {
+      description: 'Dry run: what would be removed. Real run: what was freed',
+      content: { 'application/json': { schema: z.object({ data: ServerDiskCleanupSchema, message: z.string() }) } },
+    },
+    400: { description: 'SERVER_NOT_READY or SSH_UNAVAILABLE' },
+    409: { description: 'DISK_CLEANUP_IN_PROGRESS or DEPLOY_IN_PROGRESS (real run only)' },
+    502: { description: 'SSH_ERROR or DISK_CLEANUP_FAILED: the server could not be read or cleaned' },
+  },
+});
+
+serverRouter.post('/:serverId/cleanup', requireScope('servers:write'));
+serverRouter.openapi(serverDiskCleanupRoute, async (c) => {
+  const userId = c.get('userId')!;
+  const organizationId = c.get('organizationId')!;
+  const locale = c.get('locale');
+  const { serverId } = c.req.valid('param');
+  // No body validates as {}: anything but an explicit false is a dry run
+  const dryRun = c.req.valid('json').dryRun !== false;
+
+  await requireOrgMember(organizationId, userId, 'admin', locale);
+
+  const server = await db.query.servers.findFirst({
+    where: and(eq(servers.id, serverId), eq(servers.organizationId, organizationId)),
+  });
+  if (!server) {
+    throw new HTTPException(404, { message: t(locale, 'servers', 'notFound') });
+  }
+  if (server.setupStatus !== 'completed' || server.status !== 'running') {
+    throw new HTTPException(400, { message: 'Server must be running with setup completed', cause: { code: 'SERVER_NOT_READY' } });
+  }
+  if (!server.sshPrivateKey || !server.ipv4) {
+    throw new HTTPException(400, { message: 'Server is not reachable via SSH', cause: { code: 'SSH_UNAVAILABLE' } });
+  }
+  const { ipv4, sshPrivateKey } = server;
+
+  const connect = async () => {
+    const ssh = new SSHClient();
+    await ssh.connect({ host: ipv4, port: 22, username: 'root', privateKey: decrypt(sshPrivateKey) });
+    return ssh;
+  };
+
+  if (dryRun) {
+    let ssh: SSHClient | null = null;
+    try {
+      ssh = await connect();
+      const disk = await checkServerDiskSpace(ssh);
+      const preview = await previewDeployDiskCleanup(ssh);
+      if (!preview.ran) {
+        throw new HTTPException(502, { message: 'Could not read the server to preview the cleanup', cause: { code: 'DISK_CLEANUP_FAILED' } });
+      }
+      const { deadContainers, oldImages, danglingImages, buildCacheBytes, estimatedFreedBytes } = preview;
+      return c.json(
+        {
+          data: {
+            serverId,
+            dryRun: true,
+            usedPercentBefore: disk.measured ? disk.usedPercent : null,
+            usedPercentAfter: null,
+            preview: { deadContainers, oldImages, danglingImages, buildCacheBytes, estimatedFreedBytes },
+            result: null,
+          },
+          message: 'Dry run: nothing was removed. Send dryRun: false to run the cleanup.',
+        },
+        200
+      );
+    } catch (err) {
+      if (err instanceof HTTPException) throw err;
+      logger.warn({ err, serverId }, 'Disk cleanup preview: SSH failed');
+      throw new HTTPException(502, { message: 'Could not connect to the server over SSH', cause: { code: 'SSH_ERROR' } });
+    } finally {
+      ssh?.disconnect();
+    }
+  }
+
+  const lockToken = randomUUID();
+  if (!(await acquireServerDiskCleanupLock(serverId, lockToken))) {
+    throw new HTTPException(409, {
+      message: 'A disk cleanup is already running on this server',
+      cause: { code: 'DISK_CLEANUP_IN_PROGRESS' },
+    });
+  }
+
+  const audit = {
+    organizationId,
+    userId,
+    ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip'),
+    userAgent: c.req.header('user-agent'),
+    source: auditSource(c),
+  };
+  let ssh: SSHClient | null = null;
+  try {
+    if (await hasDeployInProgress(serverId)) {
+      throw new HTTPException(409, {
+        message: 'A deploy is going on on this server; run the cleanup once it has finished',
+        cause: { code: 'DEPLOY_IN_PROGRESS' },
+      });
+    }
+
+    let usedPercentBefore: number | null = null;
+    let failure: { code: string; error: string } | null = null;
+    let result: Awaited<ReturnType<typeof runDeployDiskCleanup>> | null = null;
+    let usedPercentAfter: number | null = null;
+    try {
+      ssh = await connect();
+      const before = await checkServerDiskSpace(ssh);
+      usedPercentBefore = before.measured ? before.usedPercent : null;
+      result = await runDeployDiskCleanup(ssh);
+      if (result.ran) {
+        const after = await checkServerDiskSpace(ssh);
+        usedPercentAfter = after.measured ? after.usedPercent : null;
+      } else {
+        failure = { code: 'DISK_CLEANUP_FAILED', error: 'The disk cleanup could not run on the server' };
+      }
+    } catch (err) {
+      logger.warn({ err, serverId }, 'Manual disk cleanup: SSH failed');
+      failure = { code: 'SSH_ERROR', error: err instanceof Error ? err.message : String(err) };
+    }
+
+    const metadata = { serverId, serverName: server.name, usedPercentBefore };
+    if (failure || !result) {
+      const { code, error } = failure ?? { code: 'DISK_CLEANUP_FAILED', error: 'The disk cleanup could not run on the server' };
+      await activityService.log({
+        ...audit,
+        action: 'server.disk_cleanup_failed',
+        description: `Server "${server.name}": disk cleanup failed: ${error}`,
+        metadata: { ...metadata, code, error },
+      });
+      throw new HTTPException(502, {
+        message: code === 'SSH_ERROR' ? 'Could not connect to the server over SSH' : error,
+        cause: { code },
+      });
+    }
+
+    const summary =
+      summarizeDiskCleanup(result) +
+      (usedPercentBefore !== null && usedPercentAfter !== null ? `; disk ${usedPercentBefore}% → ${usedPercentAfter}% used` : '');
+    const { freedBytes, removedImages, removedContainers, usage } = result;
+    await activityService.log({
+      ...audit,
+      action: 'server.disk_cleaned',
+      description: `Server "${server.name}": ${summary}`,
+      metadata: { ...metadata, usedPercentAfter, summary, freedBytes, removedImages, removedContainers },
+    });
+    logger.info({ serverId, usedPercentBefore, usedPercentAfter, freedBytes, removedImages, removedContainers }, 'Manual disk cleanup finished');
+
+    return c.json(
+      {
+        data: {
+          serverId,
+          dryRun: false,
+          usedPercentBefore,
+          usedPercentAfter,
+          preview: null,
+          result: { freedBytes, removedImages, removedContainers, usage },
+        },
+        message: summary,
+      },
+      200
+    );
+  } finally {
+    ssh?.disconnect();
+    await releaseServerDiskCleanupLock(serverId, lockToken);
+  }
 });
 
 // Get a single server

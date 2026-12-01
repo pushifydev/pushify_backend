@@ -4,13 +4,17 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  buildDeployDiskCleanupPreviewScript,
   buildDeployDiskCleanupScript,
   describeCleanupForError,
   parseDeployDiskCleanupOutput,
+  parseDeployDiskCleanupPreviewOutput,
   parseDockerCreatedAt,
   parseImageInventory,
+  previewDeployDiskCleanup,
   runDeployDiskCleanup,
   selectOldProjectImages,
+  summarizeDiskCleanup,
   IMAGE_INVENTORY_COMMAND,
   ROLLBACK_IMAGES_KEPT,
   type InventoryImage,
@@ -241,5 +245,145 @@ describe('runDeployDiskCleanup', () => {
   it('never throws', async () => {
     const ssh = { exec: async () => { throw new Error('ssh down'); } } as unknown as SSHClient;
     expect((await runDeployDiskCleanup(ssh)).ran).toBe(false);
+  });
+});
+
+describe('buildDeployDiskCleanupPreviewScript (dry run)', () => {
+  const script = buildDeployDiskCleanupPreviewScript(['pushify-shop:c1abcde', "pushify-x:it's"]);
+
+  it('is valid shell', () => {
+    const res = spawnSync('bash', ['-n'], { input: script });
+    if (res.error) return; // no bash on this machine
+    expect(res.status, String(res.stderr)).toBe(0);
+    const empty = spawnSync('bash', ['-n'], { input: buildDeployDiskCleanupPreviewScript([]) });
+    expect(empty.status, String(empty.stderr)).toBe(0);
+  });
+
+  it('removes nothing: no rm, rmi, prune, volume command or container restart', () => {
+    for (const s of [script, buildDeployDiskCleanupPreviewScript([])]) {
+      expect(s).not.toMatch(/docker\s+(rm|rmi)\b|\bprune\b|volume|truncate|\brm\s/);
+      expect(s).not.toMatch(/docker\s+(stop|kill|restart|compose|start)\b/);
+    }
+  });
+
+  it('picks containers exactly as the cleanup does: dead pushify-* only, never databases or compose stacks', () => {
+    const loop = (s: string) => s.split('\n').filter((l) => /status=dead|pushify-db-|compose\.project|\[ -n "\$compose" \]/.test(l));
+    expect(loop(script)).toEqual(loop(buildDeployDiskCleanupScript([])));
+  });
+
+  it('runs against docker: only reads, and reports what the cleanup would remove', () => {
+    // A fake `docker` that records every call. c1 a dead app container, c2 a database, c3 a compose
+    // service, c4 someone else's; two dangling images, one of them used by a container.
+    const dir = mkdtempSync(join(tmpdir(), 'pushify-preview-'));
+    const log = join(dir, 'calls.log');
+    writeFileSync(log, '');
+    const fakeDocker = [
+      'docker() {',
+      `  echo "$*" >> '${log}'`,
+      '  case "$1 $2" in',
+      '    "ps -aq") echo c1; echo c2; echo c3; echo c4 ;;',
+      '    "inspect --format") case "$4" in',
+      "      c1) echo '/pushify-shop-blue|' ;;",
+      "      c2) echo '/pushify-db-main|' ;;",
+      "      c3) echo '/pushify-stack-web-1|pushify-stack' ;;",
+      "      c4) echo '/someone-else|<no value>' ;;",
+      '    esac ;;',
+      '    "inspect --size") echo 2048 ;;',
+      '    "images -q") echo sha256:dangling1; echo sha256:dangling-used ;;',
+      '    "image inspect") case "$5" in',
+      "      pushify-shop:c1abcde) echo 'sha256:old1|1000000' ;;",
+      "      pushify-shop:deploy-10000000) echo 'sha256:old1|1000000' ;;",
+      '      sha256:dangling1) echo 300000 ;;',
+      '      sha256:dangling-used) echo 999999 ;;',
+      '    esac ;;',
+      "    \"system df\") echo 'DF|Images|1GB|300MB (30%)'; echo 'DF|Local Volumes|5GB|0B (0%)'; echo 'DF|Build Cache|2GB|1.5GB' ;;",
+      '  esac',
+      '  return 0',
+      '}',
+      'df() { echo "Filesystem 1-blocks Used Available Capacity Mounted"; echo "/dev/sda1 100 42000 58 42% /"; }',
+    ].join('\n');
+
+    const res = spawnSync('sh', [], {
+      input: `${fakeDocker}\n${buildDeployDiskCleanupPreviewScript(['pushify-shop:c1abcde', 'pushify-shop:deploy-10000000'])}`,
+      encoding: 'utf8',
+    });
+    if (res.error) return; // no sh on this machine
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    rmSync(dir, { recursive: true, force: true });
+
+    // Nothing that changes the host was called
+    expect(calls.every((c) => /^(ps|inspect|images|image inspect|system df) /.test(c))).toBe(true);
+    expect(calls.some((c) => /^(rm|rmi|image prune|builder prune|volume|system prune|container prune)\b/.test(c))).toBe(false);
+
+    const p = parseDeployDiskCleanupPreviewOutput(res.stdout, new Set(['sha256:dangling-used']));
+    expect(p.ran).toBe(true);
+    expect(p.usedBytes).toBe(42000);
+    expect(p.deadContainers).toEqual([{ name: 'pushify-shop-blue', sizeBytes: 2048 }]);
+    expect(p.oldImages).toEqual([
+      { ref: 'pushify-shop:c1abcde', id: 'sha256:old1', sizeBytes: 1000000 },
+      { ref: 'pushify-shop:deploy-10000000', id: 'sha256:old1', sizeBytes: 1000000 },
+    ]);
+    expect(p.danglingImages).toEqual([{ id: 'sha256:dangling1', sizeBytes: 300000 }]);
+    expect(p.buildCacheBytes).toBe(1.5e9);
+    // Two tags of one image are counted once; the used dangling image not at all
+    expect(p.estimatedFreedBytes).toBe(2048 + 1000000 + 300000 + 1.5e9);
+    // Volumes are reported by docker system df but never counted as freeable
+    expect(p.usage.map((u) => u.type)).toEqual(['Local Volumes', 'Build Cache', 'Images']);
+  });
+});
+
+describe('parseDeployDiskCleanupPreviewOutput', () => {
+  it('is not-ran without its summary line, and never reads a real cleanup as a preview (or the reverse)', () => {
+    expect(parseDeployDiskCleanupPreviewOutput('').ran).toBe(false);
+    expect(parseDeployDiskCleanupPreviewOutput('PUSHIFY_DEPLOY_CLEANUP before=10 after=4 containers=0 images=2').ran).toBe(false);
+    expect(parseDeployDiskCleanupOutput('PUSHIFY_DISK_CLEANUP_PREVIEW used=10').ran).toBe(false);
+  });
+
+  it('reads a build cache with a percentage and skips images a container uses', () => {
+    const p = parseDeployDiskCleanupPreviewOutput(
+      ['OLD|pushify-a:x|sha256:a|10', 'DANGLING|sha256:b|5', 'DF|Build Cache|3GB|2GB (66%)', 'PUSHIFY_DISK_CLEANUP_PREVIEW used=1'].join('\n'),
+      new Set(['sha256:a'])
+    );
+    expect(p.oldImages).toEqual([]);
+    expect(p.buildCacheBytes).toBe(2e9);
+    expect(p.estimatedFreedBytes).toBe(5 + 2e9);
+  });
+});
+
+describe('previewDeployDiskCleanup', () => {
+  it('reads the inventory and runs only the read-only preview, never the cleanup', async () => {
+    const commands: string[] = [];
+    const ssh = {
+      exec: async (cmd: string) => {
+        commands.push(cmd);
+        if (cmd === IMAGE_INVENTORY_COMMAND) {
+          const lines = [1, 2, 3].flatMap((n) =>
+            deploy('pushify-shop', n).map((i) => `IMG|${i.repository}|${i.tag}|${i.id}|${i.createdAt}`)
+          );
+          return { code: 0, stdout: lines.join('\n'), stderr: '' };
+        }
+        return { code: 0, stdout: 'OLD|pushify-shop:c1abcde|sha256:pushify-shop-1|7\nPUSHIFY_DISK_CLEANUP_PREVIEW used=9', stderr: '' };
+      },
+    } as unknown as SSHClient;
+
+    const p = await previewDeployDiskCleanup(ssh, 2);
+
+    expect(commands).toHaveLength(2);
+    expect(commands[1]).toBe(buildDeployDiskCleanupPreviewScript(['pushify-shop:c1abcde', 'pushify-shop:deploy-10000000']));
+    expect(commands.join('\n')).not.toMatch(/docker\s+(rm|rmi)\b|\bprune\b/);
+    expect(p).toMatchObject({ ran: true, estimatedFreedBytes: 7, usedBytes: 9 });
+  });
+
+  it('never throws', async () => {
+    const ssh = { exec: async () => { throw new Error('ssh down'); } } as unknown as SSHClient;
+    expect((await previewDeployDiskCleanup(ssh)).ran).toBe(false);
+  });
+});
+
+describe('summarizeDiskCleanup', () => {
+  it('says what was freed and removed', () => {
+    const r = parseDeployDiskCleanupOutput('PUSHIFY_DEPLOY_CLEANUP before=4294967296 after=0 containers=1 images=3');
+    expect(summarizeDiskCleanup(r)).toBe('Disk cleanup freed 4 GB (removed 3 old image tag(s), 1 dead container(s))');
+    expect(summarizeDiskCleanup({ ...r, removedImages: 0, removedContainers: 0 })).toBe('Disk cleanup freed 4 GB');
   });
 });
