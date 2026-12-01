@@ -24,6 +24,7 @@ The response shapes of sections 1 and 3 are checked by `src/routes/api-contracts
 | 7 | Log and metric drains | `GET/POST /api/v1/log-drains`, `PATCH/DELETE /api/v1/log-drains/:id`, `POST /api/v1/log-drains/:id/test`, `POST /api/v1/log-drains/sync` | yes |
 | 8 | Move a project to another server | `POST /api/v1/projects/:projectId/transfer` | yes (stateless apps and persistent volumes) |
 | 9 | Superseded webhook deploys (auto-cancel) | `PATCH /api/v1/projects/:projectId/settings`, `GET /api/v1/projects/:projectId/deployments` | yes |
+| 10 | Server disk cleanup by hand (dry run first) | `POST /api/v1/servers/:serverId/cleanup` | yes (in the OpenAPI document) |
 
 ## Conventions (all sections)
 
@@ -821,3 +822,95 @@ preview). A deploy cancelled by hand has `errorMessage: null`. WebSocket, channe
 
 **GitHub**: with `settings.prStatusChecksEnabled: true`, the cancelled commit gets the commit status
 `error` (context `Pushify/deployment`) with the same text; the commit the new deploy builds is left alone.
+
+---
+
+## 10. Server disk cleanup by hand (dry run first)
+
+`POST /api/v1/servers/:serverId/cleanup` — in the OpenAPI document (schemas `ServerDiskCleanupRequest`,
+`ServerDiskCleanup`, `ServerDiskCleanupPreview`, `ServerDiskCleanupResult`).
+
+- **Source**: `src/routes/servers.ts` (`serverDiskCleanupRoute`), `src/lib/deploy-disk-cleanup.ts`
+  (`previewDeployDiskCleanup`, `runDeployDiskCleanup`), `src/lib/server-disk-cleanup-lock.ts`.
+- **Auth**: session or API key. **Scope**: `servers:write`. **Role**: owner or admin (dry run too).
+- **Servers**: managed and connected (BYOS); must be `running`, setup `completed`, reachable over SSH.
+- **Body** (optional): `{ "dryRun": boolean }`. No body, `{}` or `dryRun: true` is a dry run. Runs over
+  SSH during the request; a real run can take a few minutes on a large build cache.
+
+What the real run removes (the same cleanup a deploy runs when the disk guard trips): all unused build
+cache, dangling images no container uses, project images beyond the newest 5 per project (never
+`latest`, never one a container uses) and dead `pushify-*` app containers. Never touched: running and
+stopped containers (a sleeping app is a stopped container), `pushify-db-*`, compose stacks, volumes,
+tagged non-Pushify images. Dangling images and build cache are host-wide: Docker does not record who
+made them.
+
+### Response `200`
+
+Dry run (nothing removed, not audited):
+
+```json
+{
+  "data": {
+    "serverId": "…",
+    "dryRun": true,
+    "usedPercentBefore": 88,
+    "usedPercentAfter": null,
+    "preview": {
+      "deadContainers": [{ "name": "pushify-old-blue", "sizeBytes": 4096 }],
+      "oldImages": [{ "ref": "pushify-shop:deploy-1a2b3c", "id": "sha256:…", "sizeBytes": 412000000 }],
+      "danglingImages": [{ "id": "sha256:…", "sizeBytes": 500000000 }],
+      "buildCacheBytes": 2000000000,
+      "estimatedFreedBytes": 2912004096
+    },
+    "result": null
+  },
+  "message": "Dry run: nothing was removed. Send dryRun: false to run the cleanup."
+}
+```
+
+Real run (`dryRun: false`):
+
+```json
+{
+  "data": {
+    "serverId": "…",
+    "dryRun": false,
+    "usedPercentBefore": 88,
+    "usedPercentAfter": 71,
+    "preview": null,
+    "result": {
+      "freedBytes": 4294967296,
+      "removedImages": 2,
+      "removedContainers": 1,
+      "usage": [{ "type": "Local Volumes", "size": "20GB", "bytes": 20000000000 }]
+    }
+  },
+  "message": "Disk cleanup freed 4 GB (removed 2 old image tag(s), 1 dead container(s)); disk 88% → 71% used"
+}
+```
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `usedPercentBefore` / `usedPercentAfter` | number \| null | root filesystem; `null` when `df` was unreadable, `usedPercentAfter` always `null` on a dry run |
+| `preview.oldImages[]` | `{ ref, id, sizeBytes }` | one entry per tag; several tags can share an `id` |
+| `preview.estimatedFreedBytes` | number | containers + each image once + build cache; an upper bound (shared layers) |
+| `result.usage[]` | `{ type, size, bytes }` | `docker system df` after the run, largest first |
+
+A real run is audited as `server.disk_cleaned` (metadata: `serverId`, `serverName`,
+`usedPercentBefore`, `usedPercentAfter`, `summary`, `freedBytes`, `removedImages`, `removedContainers`)
+or `server.disk_cleanup_failed` (`code`, `error`), and appears on `GET /api/v1/servers/:serverId/timeline`
+as lifecycle `type: "disk_cleaned"` / `"disk_cleanup_failed"` with `detail`.
+
+### Errors
+
+| Status | `code` | When |
+|--------|--------|------|
+| 400 | `SERVER_NOT_READY` | not `running` or setup not `completed` |
+| 400 | `SSH_UNAVAILABLE` | no IPv4 or no stored SSH key |
+| 400 | `VALIDATION_ERROR` | `dryRun` is not a boolean |
+| 403 | `FORBIDDEN` | member or viewer; API key without `servers:write` |
+| 404 | `NOT_FOUND` | server not in the caller's organization |
+| 409 | `DISK_CLEANUP_IN_PROGRESS` | real run only: another cleanup (by hand, hourly or a deploy's) holds the server's lock |
+| 409 | `DEPLOY_IN_PROGRESS` | real run only: a deploy on the server is `pending`, `building` or `deploying` |
+| 502 | `SSH_ERROR` | the server could not be reached (a real run is audited as failed) |
+| 502 | `DISK_CLEANUP_FAILED` | the preview or cleanup gave no result

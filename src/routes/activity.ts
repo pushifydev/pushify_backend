@@ -55,6 +55,8 @@ const ActivityActionEnum = z.enum([
   'server.patches_applied',
   'server.patches_failed',
   'server.patches_skipped',
+  'server.disk_cleaned',
+  'server.disk_cleanup_failed',
   'preview.redeployed',
   'preview.closed',
   'log_drain.created',

@@ -27,6 +27,9 @@ import { logger } from './logger';
  *     never the `latest` image, never an image a container (running or stopped) uses, and `docker
  *     rmi` runs without `-f` so Docker refuses anything still in use.
  * Never volumes: no `--volumes`, no `volume prune`, no `system prune`.
+ *
+ * Owners and admins can also run it by hand (POST /servers/:serverId/cleanup), first as a
+ * read-only preview (`previewDeployDiskCleanup`) that picks the same containers and images.
  */
 
 /** Images kept per project image repository for rollback (on top of `latest` and in-use ones). */
@@ -112,6 +115,25 @@ export function selectOldProjectImages(
   return refs;
 }
 
+const USED_BYTES_FN = 'used() { df -P -B1 / 2>/dev/null | tail -1 | awk \'{print $3}\'; }';
+
+/**
+ * Loop over the containers the cleanup may remove: dead ones only (they can never start again),
+ * named `pushify-*`, never databases (`pushify-db-*`) or compose stacks. `body` runs once per such
+ * container with `$id` and `$name` set: the cleanup removes it, the preview only reports it.
+ */
+function deadAppContainerLoop(body: string): string[] {
+  return [
+    'for id in $(docker ps -aq --no-trunc --filter status=dead 2>/dev/null); do',
+    '  info=$(docker inspect --format \'{{.Name}}|{{index .Config.Labels "com.docker.compose.project"}}\' "$id" 2>/dev/null) || continue',
+    '  name=${info%%|*}; compose=${info#*|}',
+    '  case "$name" in /pushify-db-*) continue ;; /pushify-*) ;; *) continue ;; esac',
+    '  [ -n "$compose" ] && [ "$compose" != "<no value>" ] && continue',
+    `  ${body}`,
+    'done',
+  ];
+}
+
 /**
  * Shell run over SSH. Prints `DF|<type>|<size>` lines (docker system df after the cleanup) and
  * one summary line:
@@ -119,18 +141,11 @@ export function selectOldProjectImages(
  */
 export function buildDeployDiskCleanupScript(oldImageRefs: string[]): string {
   const lines = [
-    'used() { df -P -B1 / 2>/dev/null | tail -1 | awk \'{print $3}\'; }',
+    USED_BYTES_FN,
     'BEFORE=$(used)',
     'CTR=0',
     'IMG=0',
-    // Dead containers only (they can never start again); never databases or compose stacks.
-    'for id in $(docker ps -aq --no-trunc --filter status=dead 2>/dev/null); do',
-    '  info=$(docker inspect --format \'{{.Name}}|{{index .Config.Labels "com.docker.compose.project"}}\' "$id" 2>/dev/null) || continue',
-    '  name=${info%%|*}; compose=${info#*|}',
-    '  case "$name" in /pushify-db-*) continue ;; /pushify-*) ;; *) continue ;; esac',
-    '  [ -n "$compose" ] && [ "$compose" != "<no value>" ] && continue',
-    '  docker rm "$id" >/dev/null 2>&1 && CTR=$((CTR + 1))',
-    'done',
+    ...deadAppContainerLoop('docker rm "$id" >/dev/null 2>&1 && CTR=$((CTR + 1))'),
   ];
   if (oldImageRefs.length > 0) {
     // No -f: Docker refuses an image a container (running or stopped) still uses.
@@ -146,6 +161,42 @@ export function buildDeployDiskCleanupScript(oldImageRefs: string[]): string {
     'AFTER=$(used)',
     "docker system df --format 'DF|{{.Type}}|{{.Size}}' 2>/dev/null",
     `echo "${DEPLOY_CLEANUP_MARKER} before=\${BEFORE:-0} after=\${AFTER:-0} containers=\${CTR} images=\${IMG}"`
+  );
+  return lines.join('\n');
+}
+
+/** Not prefixed by DEPLOY_CLEANUP_MARKER: a preview's output can never read as a cleanup that ran. */
+export const DEPLOY_CLEANUP_PREVIEW_MARKER = 'PUSHIFY_DISK_CLEANUP_PREVIEW';
+
+/**
+ * Read-only twin of buildDeployDiskCleanupScript: the same containers and images, but it only
+ * reads (`docker ps / inspect / images / system df`, `df`); nothing is removed or pruned. Prints:
+ *   CTR|<name>|<writable layer bytes>     a dead Pushify app container the cleanup would remove
+ *   OLD|<ref>|<image id>|<bytes>          an old project image tag it would remove
+ *   DANGLING|<image id>|<bytes>           a dangling image (`docker image prune -f` keeps those a container uses)
+ *   DF|<type>|<size>|<reclaimable>        docker system df; all unused build cache goes (`builder prune -af`)
+ *   PUSHIFY_DISK_CLEANUP_PREVIEW used=<used bytes>
+ */
+export function buildDeployDiskCleanupPreviewScript(oldImageRefs: string[]): string {
+  const lines = [
+    USED_BYTES_FN,
+    ...deadAppContainerLoop(
+      'echo "CTR|${name#/}|$(docker inspect --size --format \'{{.SizeRw}}\' "$id" 2>/dev/null)"'
+    ),
+  ];
+  if (oldImageRefs.length > 0) {
+    lines.push(
+      `for ref in ${oldImageRefs.map(shSingleQuote).join(' ')}; do`,
+      '  info=$(docker image inspect --format \'{{.Id}}|{{.Size}}\' "$ref" 2>/dev/null) && echo "OLD|$ref|$info"',
+      'done'
+    );
+  }
+  lines.push(
+    'for img in $(docker images -q --no-trunc --filter dangling=true 2>/dev/null); do',
+    '  size=$(docker image inspect --format \'{{.Size}}\' "$img" 2>/dev/null) && echo "DANGLING|$img|$size"',
+    'done',
+    "docker system df --format 'DF|{{.Type}}|{{.Size}}|{{.Reclaimable}}' 2>/dev/null",
+    `echo "${DEPLOY_CLEANUP_PREVIEW_MARKER} used=$(used)"`
   );
   return lines.join('\n');
 }
@@ -177,20 +228,25 @@ const NOT_RAN: DeployDiskCleanupResult = {
   usage: [],
 };
 
-export function parseDeployDiskCleanupOutput(stdout: string): DeployDiskCleanupResult {
-  const lines = stdout.split('\n').map((l) => l.trim());
-  const summary = lines.find((l) => l.startsWith(DEPLOY_CLEANUP_MARKER));
-  if (!summary) return { ...NOT_RAN, usage: [] };
+/** A count or byte figure from the script; anything unreadable or negative is 0. */
+function num(v: string | undefined): number {
+  const n = parseInt(v ?? '', 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** `key=value` fields of a summary line after its marker. */
+function summaryFields(line: string, marker: string): Record<string, string> {
   const fields: Record<string, string> = {};
-  for (const part of summary.slice(DEPLOY_CLEANUP_MARKER.length).trim().split(/\s+/)) {
+  for (const part of line.slice(marker.length).trim().split(/\s+/)) {
     const eq = part.indexOf('=');
     if (eq > 0) fields[part.slice(0, eq)] = part.slice(eq + 1);
   }
-  const num = (v: string | undefined) => {
-    const n = parseInt(v ?? '', 10);
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  };
-  const usage = lines
+  return fields;
+}
+
+/** `DF|<type>|<size>[|<reclaimable>]` lines, largest first. */
+function parseDockerUsage(lines: string[]): DockerUsageEntry[] {
+  return lines
     .filter((l) => l.startsWith('DF|'))
     .map((l) => {
       const [, type = '', size = ''] = l.split('|');
@@ -198,6 +254,14 @@ export function parseDeployDiskCleanupOutput(stdout: string): DeployDiskCleanupR
     })
     .filter((u) => u.type)
     .sort((a, b) => b.bytes - a.bytes);
+}
+
+export function parseDeployDiskCleanupOutput(stdout: string): DeployDiskCleanupResult {
+  const lines = stdout.split('\n').map((l) => l.trim());
+  const summary = lines.find((l) => l.startsWith(DEPLOY_CLEANUP_MARKER));
+  if (!summary) return { ...NOT_RAN, usage: [] };
+  const fields = summaryFields(summary, DEPLOY_CLEANUP_MARKER);
+  const usage = parseDockerUsage(lines);
   return {
     ran: true,
     waitedForOther: false,
@@ -206,6 +270,81 @@ export function parseDeployDiskCleanupOutput(stdout: string): DeployDiskCleanupR
     removedImages: num(fields.images),
     usage,
   };
+}
+
+/** What the cleanup would remove now, read without removing anything. */
+export interface DeployDiskCleanupPreview {
+  /** False when the preview did not run (summary line missing, SSH error) */
+  ran: boolean;
+  /** Dead Pushify app containers (`sizeBytes`: writable layer) */
+  deadContainers: Array<{ name: string; sizeBytes: number }>;
+  /** Old project image tags beyond the rollback window; one image can carry several tags */
+  oldImages: Array<{ ref: string; id: string; sizeBytes: number }>;
+  /** Dangling (untagged) images no container uses */
+  danglingImages: Array<{ id: string; sizeBytes: number }>;
+  /** Unused build cache: `docker builder prune -af` removes all of it */
+  buildCacheBytes: number;
+  /**
+   * Containers + each image once + build cache. An upper bound: an image's size includes layers
+   * it may share with images that stay.
+   */
+  estimatedFreedBytes: number;
+  /** Used bytes on / now */
+  usedBytes: number;
+  /** `docker system df`, largest first */
+  usage: DockerUsageEntry[];
+}
+
+function emptyPreview(): DeployDiskCleanupPreview {
+  return {
+    ran: false,
+    deadContainers: [],
+    oldImages: [],
+    danglingImages: [],
+    buildCacheBytes: 0,
+    estimatedFreedBytes: 0,
+    usedBytes: 0,
+    usage: [],
+  };
+}
+
+/**
+ * Output of buildDeployDiskCleanupPreviewScript. `inUse` (from the image inventory) drops images a
+ * container uses: `docker rmi` without -f and `docker image prune` would refuse them anyway.
+ */
+export function parseDeployDiskCleanupPreviewOutput(
+  stdout: string,
+  inUse: Set<string> = new Set()
+): DeployDiskCleanupPreview {
+  const lines = stdout.split('\n').map((l) => l.trim());
+  const summary = lines.find((l) => l.startsWith(DEPLOY_CLEANUP_PREVIEW_MARKER));
+  if (!summary) return emptyPreview();
+
+  const preview = emptyPreview();
+  preview.ran = true;
+  preview.usedBytes = num(summaryFields(summary, DEPLOY_CLEANUP_PREVIEW_MARKER).used);
+  for (const line of lines) {
+    const parts = line.split('|');
+    if (parts[0] === 'CTR' && parts[1]) {
+      preview.deadContainers.push({ name: parts[1], sizeBytes: num(parts[2]) });
+    } else if (parts[0] === 'OLD' && parts[1] && parts[2] && !inUse.has(parts[2])) {
+      preview.oldImages.push({ ref: parts[1], id: parts[2], sizeBytes: num(parts[3]) });
+    } else if (parts[0] === 'DANGLING' && parts[1] && !inUse.has(parts[1])) {
+      preview.danglingImages.push({ id: parts[1], sizeBytes: num(parts[2]) });
+    } else if (parts[0] === 'DF' && parts[1] === 'Build Cache') {
+      // Reclaimable reads `1.2GB` or `1.2GB (50%)`
+      preview.buildCacheBytes = parseDockerSizeToBytes((parts[3] ?? '').split(' ')[0] ?? '');
+    }
+  }
+  preview.usage = parseDockerUsage(lines);
+
+  const imageBytes = new Map<string, number>();
+  for (const img of [...preview.oldImages, ...preview.danglingImages]) imageBytes.set(img.id, img.sizeBytes);
+  preview.estimatedFreedBytes =
+    preview.deadContainers.reduce((sum, c) => sum + c.sizeBytes, 0) +
+    [...imageBytes.values()].reduce((sum, b) => sum + b, 0) +
+    preview.buildCacheBytes;
+  return preview;
 }
 
 /** Bytes as GB with one decimal, the unit the disk check reports free space in. */
@@ -232,20 +371,52 @@ export function describeCleanupForError(result: DeployDiskCleanupResult): string
   );
 }
 
+/** What a cleanup that ran did, e.g. `Disk cleanup freed 8.5 GB (removed 4 old image tag(s))`. */
+export function summarizeDiskCleanup(result: DeployDiskCleanupResult): string {
+  const removed = [
+    result.removedImages > 0 ? `${result.removedImages} old image tag(s)` : null,
+    result.removedContainers > 0 ? `${result.removedContainers} dead container(s)` : null,
+  ].filter(Boolean);
+  return `Disk cleanup freed ${formatGb(result.freedBytes)} GB` + (removed.length ? ` (removed ${removed.join(', ')})` : '');
+}
+
+/** Image inventory of the server and the old project image tags the cleanup would remove. */
+async function chooseOldProjectImages(ssh: SSHClient, keep: number): Promise<{ refs: string[]; inUse: Set<string> }> {
+  const inventory = await ssh.exec(IMAGE_INVENTORY_COMMAND);
+  const { images, inUse } = parseImageInventory(inventory.stdout ?? '');
+  return { refs: selectOldProjectImages(images, inUse, keep), inUse };
+}
+
 /** Inventory, choose and remove. Never throws: a failed cleanup must not mask the disk reason. */
 export async function runDeployDiskCleanup(
   ssh: SSHClient,
   keep: number = ROLLBACK_IMAGES_KEPT
 ): Promise<DeployDiskCleanupResult> {
   try {
-    const inventory = await ssh.exec(IMAGE_INVENTORY_COMMAND);
-    const { images, inUse } = parseImageInventory(inventory.stdout ?? '');
-    const refs = selectOldProjectImages(images, inUse, keep);
+    const { refs } = await chooseOldProjectImages(ssh, keep);
     const result = await ssh.exec(buildDeployDiskCleanupScript(refs));
     return parseDeployDiskCleanupOutput(result.stdout ?? '');
   } catch (err) {
     logger.warn({ err }, 'Deploy disk cleanup failed');
     return { ...NOT_RAN, usage: [] };
+  }
+}
+
+/**
+ * Inventory and choose as runDeployDiskCleanup does, then only report: nothing is removed.
+ * Never throws; `ran: false` when it could not read the server.
+ */
+export async function previewDeployDiskCleanup(
+  ssh: SSHClient,
+  keep: number = ROLLBACK_IMAGES_KEPT
+): Promise<DeployDiskCleanupPreview> {
+  try {
+    const { refs, inUse } = await chooseOldProjectImages(ssh, keep);
+    const result = await ssh.exec(buildDeployDiskCleanupPreviewScript(refs));
+    return parseDeployDiskCleanupPreviewOutput(result.stdout ?? '', inUse);
+  } catch (err) {
+    logger.warn({ err }, 'Disk cleanup preview failed');
+    return emptyPreview();
   }
 }
 
@@ -269,13 +440,7 @@ export async function reclaimDiskBeforeDeploy(
     onProgress('🧹 Disk is too full to deploy — cleaning build cache, dangling and old images (volumes and databases are never touched)...');
     const result = await runDeployDiskCleanup(ssh);
     if (result.ran) {
-      const removed = [
-        result.removedImages > 0 ? `${result.removedImages} old image tag(s)` : null,
-        result.removedContainers > 0 ? `${result.removedContainers} dead container(s)` : null,
-      ].filter(Boolean);
-      onProgress(
-        `🧹 Disk cleanup freed ${formatGb(result.freedBytes)} GB` + (removed.length ? ` (removed ${removed.join(', ')})` : '')
-      );
+      onProgress(`🧹 ${summarizeDiskCleanup(result)}`);
     } else {
       onProgress('⚠️ Disk cleanup could not run on this server');
     }
