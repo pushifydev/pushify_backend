@@ -66,6 +66,14 @@ proxies it); the other services keep talking to each other by name inside the st
 `ports:` are not published — a compose file that maps `5432:5432` would otherwise put the database
 on the internet. The field is empty by default and a compose file is never picked up on its own.
 
+A compose file may split the stack with a top-level `include:` (a single file, a `path:` list with
+overrides, nested includes, `env_file:` and `project_directory:`), on production, staging and PR
+preview deploys alike. The deploy merges the tree with `docker compose config` first, so services
+from included files can be the served one and get the same port rewrite and shared-runner checks.
+Every path an include names must stay inside the project's root directory (symlinks included);
+remote includes (`oci://`, git URLs) and paths with `${VARIABLES}` are refused with the file that
+names them. Include needs Docker Compose 2.20 or newer on the server.
+
 A project can also deploy a **ready image** instead of a repository: put the reference in project
 settings → *Docker image* (`ghcr.io/acme/api:1.4`) and every deploy pulls that reference again —
 moving the tag and redeploying ships the new image. Such a project needs a server; the no-server
