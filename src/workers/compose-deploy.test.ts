@@ -24,6 +24,14 @@ const state = {
   serverImages: {} as Record<string, string | null>,
   /** What a pull of each of them brings: name → ID in the registry now */
   registryImages: {} as Record<string, string>,
+  /** Files in the checkout that `cat` reads, by absolute path */
+  files: {} as Record<string, string>,
+  /** What the merge (`docker compose -f <their file> … config`) prints for a file with includes */
+  merged: '',
+  /** The merge fails with this on stderr */
+  mergeError: '',
+  /** Files written to the server, by path */
+  uploads: {} as Record<string, string>,
 };
 
 const imageIdOf = (name: string) => (name === 'pushify-shop-web' ? state.imageId : state.serverImages[name] ?? null);
@@ -41,7 +49,14 @@ vi.mock('./remote-deployment', () => ({ setupNginxAndDomain, openFirewallPort })
 vi.mock('../db', () => ({ db: { select: () => { throw new Error('no db in this test'); } } }));
 
 const { deployComposeFromRepo } = await import('./compose-deploy');
+const { getOrAssignPort } = await import('./port-manager');
+const { planCompose, renderDeployableCompose } = await import('../lib/compose-project');
+const { parse: parseYaml } = await import('yaml');
 type Options = Parameters<typeof deployComposeFromRepo>[1];
+
+const REPO = '/opt/pushify/apps/shop/repo';
+const COMPOSE_FILE = `${REPO}/docker-compose.yml`;
+const DEPLOYABLE = `${REPO}/docker-compose.pushify.yml`;
 
 const COMPOSE_YAML = `services:
   web:
@@ -73,7 +88,16 @@ function fakeSsh() {
       state.commands.push(command);
       const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
       if (command.startsWith('docker compose version')) return ok('Docker Compose version v2.27.0');
-      if (command.startsWith('cat ')) return ok(COMPOSE_YAML);
+      if (command.startsWith('cat ')) {
+        const file = quotedArgs(command)[0];
+        return file in state.files ? ok(state.files[file]) : { code: 1, stdout: '', stderr: 'No such file' };
+      }
+      if (command.startsWith('realpath ')) return ok(`${quotedArgs(command)[0]}\n`);
+      const merge = / -f '[^']*\/(compose|docker-compose)\.ya?ml' -p '([^']+)' config$/.exec(command);
+      if (merge) {
+        if (state.mergeError) return { code: 1, stdout: '', stderr: state.mergeError };
+        return ok(state.merged.replace(/__PROJECT__/g, merge[2]));
+      }
       if (command.startsWith('git -C ') && command.includes(' rev-parse HEAD')) return ok(`${state.head}\n`);
       if (/ config 2>\/dev\/null$/.test(command)) return ok(resolvedConfig());
       if (/ config --images 2>\/dev\/null$/.test(command)) {
@@ -106,7 +130,9 @@ function fakeSsh() {
       if (/ ps -q 2>&1$/.test(command)) return ok('abc123\n');
       return ok();
     },
-    async uploadFile() {},
+    async uploadFile(content: string, file: string) {
+      state.uploads[file] = content;
+    },
     async fileExists() {
       return false;
     },
@@ -123,7 +149,7 @@ function deploy(overrides: Partial<Options> = {}) {
     deploySlug: 'shop',
     projectDir: '/opt/pushify/apps/shop',
     workDir: '/opt/pushify/apps/shop/repo',
-    composeFile: '/opt/pushify/apps/shop/repo/docker-compose.yml',
+    composeFile: COMPOSE_FILE,
     service: null,
     port: null,
     envVars: {},
@@ -156,6 +182,10 @@ beforeEach(() => {
   state.imageId = 'sha256:111';
   state.serverImages = {};
   state.registryImages = {};
+  state.files = { [COMPOSE_FILE]: COMPOSE_YAML };
+  state.merged = '';
+  state.mergeError = '';
+  state.uploads = {};
   progress.length = 0;
   vi.clearAllMocks();
 });
@@ -316,5 +346,159 @@ describe('deployComposeFromRepo: pull policy', () => {
 
     expect(state.commands[pullIndex()]).not.toContain('--policy');
     expect(progress).toContain('⬇️ Pulling images (pull policy: always)...');
+  });
+});
+
+/**
+ * Top-level `include:`. Before, the root file was planned, checked and rewritten on its own: a
+ * root made only of includes was refused ("declares no services"), an included service could not
+ * be the one served, its `ports:` stayed published on the host, and on a shared runner nothing in
+ * an included file was checked. The tree is now merged first and everything reads the merge.
+ */
+describe('deployComposeFromRepo: compose files with include', () => {
+  /** One fixture with every form: a single include, a path list, a nested include, an env_file */
+  const INCLUDING = {
+    [COMPOSE_FILE]: `include:
+  - ./services/db/compose.yml
+  - path:
+      - ./services/web/compose.yml
+      - ./services/web/compose.prod.yml
+    env_file: ./services/web/web.env
+`,
+    [`${REPO}/services/db/compose.yml`]: `include:
+  - ./cache/compose.yml
+services:
+  db:
+    image: postgres:16
+    ports: ["5432:5432"]
+`,
+    [`${REPO}/services/db/cache/compose.yml`]: 'services:\n  cache:\n    image: redis:7\n    ports: ["6379:6379"]\n',
+    [`${REPO}/services/web/compose.yml`]: 'services:\n  web:\n    build: .\n    ports: ["3000:3000"]\n',
+    [`${REPO}/services/web/compose.prod.yml`]: 'services:\n  web:\n    environment:\n      API_URL: ${API_URL}\n',
+  };
+
+  /** What `docker compose config` prints for it (__PROJECT__ is the -p name) */
+  const MERGED = `name: __PROJECT__
+services:
+  cache:
+    image: redis:7
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        target: 6379
+        published: "6379"
+        protocol: tcp
+  db:
+    image: postgres:16
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        target: 5432
+        published: "5432"
+        protocol: tcp
+  web:
+    build:
+      context: ${REPO}/services/web
+      dockerfile: Dockerfile
+    environment:
+      API_URL: https://api.example.com
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        target: 3000
+        published: "3000"
+        protocol: tcp
+networks:
+  default:
+    name: __PROJECT___default
+`;
+
+  const mergeIndex = () => indexOf(/ config$/);
+  type Deployed = { name?: string; include?: unknown; services: Record<string, { ports?: unknown; build?: unknown }> };
+  const deployed = () => parseYaml(state.uploads[DEPLOYABLE]) as Deployed;
+
+  beforeEach(() => {
+    state.files = { ...INCLUDING };
+    state.merged = MERGED;
+  });
+
+  it('merges the include tree, serves an included service and takes every other port off the host', async () => {
+    const result = await deploy({ service: 'web' });
+
+    expect(result.success).toBe(true);
+    expect(progress).toContain(
+      '📎 Merging 4 included compose file(s): services/db/compose.yml, services/db/cache/compose.yml, ' +
+        'services/web/compose.yml, services/web/compose.prod.yml'
+    );
+    // The merge reads their file with the project's variables, under the stack's own name
+    const merge = state.commands[mergeIndex()];
+    expect(merge).toContain(`--env-file '${REPO}/.env.pushify'`);
+    expect(merge).toContain(`-f '${COMPOSE_FILE}' -p 'pushify-shop' config`);
+    expect(state.uploads[`${REPO}/.env.pushify`]).toBeDefined();
+
+    const file = deployed();
+    expect(file.include).toBeUndefined();
+    expect(file.name).toBe('pushify-shop');
+    expect(file.services.web.ports).toEqual(['5123:3000']);
+    expect(file.services.web.build).toEqual({ context: `${REPO}/services/web`, dockerfile: 'Dockerfile' });
+    expect('ports' in file.services.db).toBe(false);
+    expect('ports' in file.services.cache).toBe(false);
+    expect(progress).toContain('🔒 Not publishing ports for cache, db — they are reachable inside the stack by name');
+    // Everything after runs against the merged file
+    expect(state.commands[indexOf(/ up -d /)]).toContain(`-f '${DEPLOYABLE}' -p 'pushify-shop'`);
+  });
+
+  it('a PR preview deploys the same fixture under its own stack name', async () => {
+    const result = await deploy({ service: 'web', deploySlug: 'shop-pr-7' });
+
+    expect(result.success).toBe(true);
+    expect(state.commands[mergeIndex()]).toContain(`-f '${COMPOSE_FILE}' -p 'pushify-shop-pr-7' config`);
+    expect(deployed().name).toBe('pushify-shop-pr-7');
+    expect(deployed().services.web.ports).toEqual(['5123:3000']);
+    expect(state.commands[indexOf(/ up -d /)]).toContain(`-p 'pushify-shop-pr-7'`);
+    expect(getOrAssignPort).toHaveBeenCalledWith(expect.anything(), 'shop-pr-7', expect.anything());
+  });
+
+  it('on a shared runner, an included service is checked like any other', async () => {
+    state.merged = MERGED.replace(
+      '  web:\n',
+      '  agent:\n    image: acme/agent\n    volumes:\n      - type: bind\n        source: /var/run/docker.sock\n        target: /var/run/docker.sock\n  web:\n'
+    );
+
+    await expect(deploy({ service: 'web', sharedHost: true })).rejects.toThrow(/service "agent".*Docker socket/);
+    expect(getOrAssignPort).not.toHaveBeenCalled();
+    expect(state.uploads[DEPLOYABLE]).toBeUndefined();
+  });
+
+  it('refuses an include outside the root directory before compose reads it', async () => {
+    state.files[COMPOSE_FILE] = 'include:\n  - ../../other/repo/docker-compose.yml\n';
+
+    await expect(deploy({ service: 'web' })).rejects.toThrow(
+      /Refusing to deploy: docker-compose\.yml includes "\.\.\/\.\.\/other\/repo\/docker-compose\.yml", which is outside the project's root directory/
+    );
+    expect(mergeIndex()).toBe(-1);
+    expect(state.uploads[DEPLOYABLE]).toBeUndefined();
+  });
+
+  it('a merge compose refuses fails the deploy with its reason, before anything is stopped', async () => {
+    state.mergeError = 'services.web.build: include is not supported by this version';
+
+    await expect(deploy({ service: 'web' })).rejects.toThrow(/could not merge the included compose files:\nservices\.web/);
+    expect(indexOf(/ down /)).toBe(-1);
+  });
+
+  it('a file without include deploys exactly as before: no merge, the same rewritten file', async () => {
+    state.files = { [COMPOSE_FILE]: COMPOSE_YAML };
+
+    await deploy();
+
+    expect(mergeIndex()).toBe(-1);
+    expect(indexOf(/^realpath /)).toBe(-1);
+    const planned = planCompose(COMPOSE_YAML);
+    if ('error' in planned) throw new Error(planned.error);
+    expect(state.uploads[DEPLOYABLE]).toBe(renderDeployableCompose(COMPOSE_YAML, planned.plan, { hostPort: 5123 }).yaml);
   });
 });

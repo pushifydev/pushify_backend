@@ -4,7 +4,7 @@ import type { servers } from '../db/schema/servers';
 import { getOrAssignPort } from './port-manager';
 import { shSingleQuote } from './shell';
 import { checkComposeFile } from '../lib/host-access-guard';
-import { COMPOSE_FILENAMES, planCompose, renderDeployableCompose } from '../lib/compose-project';
+import { COMPOSE_FILENAMES, composeIncludes, planCompose, renderDeployableCompose } from '../lib/compose-project';
 import { dockerConfigPrefix } from '../lib/registry';
 import {
   composeBuildInputsHash,
@@ -121,25 +121,6 @@ export async function deployComposeFromRepo(
   if (read.code !== 0) throw new Error(`Could not read the compose file: ${read.stderr.trim()}`);
   const composeYaml = read.stdout;
 
-  // What may it take from the host? On a shared runner: the project's own directory and nothing
-  // else. That is the project directory, not the checkout inside it — the checkout is wiped and
-  // cloned again every deploy, so anything bind-mounted from it would lose its data. A stack
-  // that wants a host path for state should use /opt/pushify/apps/<slug>/… (or a named volume).
-  const hostProblem = checkComposeFile(composeYaml, { sharedHost, projectDir });
-  if (hostProblem) throw new Error(`Refusing to deploy: ${hostProblem}`);
-
-  // Which service does the world reach, and on which port?
-  const planned = planCompose(composeYaml, { service: options.service, port: options.port });
-  if ('error' in planned) throw new Error(`Refusing to deploy: ${planned.error}`);
-  const plan = planned.plan;
-  onProgress(`🎯 Serving service "${plan.service}" on container port ${plan.containerPort}`);
-
-  // A stable host port, so the URL and the firewall rule survive redeploys
-  const { port: hostPort, isNew } = await getOrAssignPort(ssh, deploySlug, {
-    range: { min: 5000, max: 5999 },
-  });
-  onProgress(`📌 ${isNew ? 'Assigned' : 'Reusing'} host port ${hostPort} → ${plan.service}:${plan.containerPort}`);
-
   // The project's environment variables, for ${VAR} in the compose file and for the containers.
   // A committed .env is read first, so the file keeps working the way it does locally, and the
   // project's own variables win over it.
@@ -153,11 +134,44 @@ export async function deployComposeFromRepo(
     .map((file) => `--env-file ${shSingleQuote(file)}`)
     .join(' ');
 
+  // A top-level `include:` pulls in other compose files, which the checks below would not see.
+  // The included files are checked first (inside the root directory, in the repository, named
+  // without variables), then compose merges the tree into one file — with the project's
+  // variables and each include's env_file — and everything below reads that. A file without
+  // includes is used as it is.
+  const stackYaml = await mergeComposeIncludes(ssh, {
+    composeFile,
+    composeYaml,
+    workDir,
+    stackName,
+    envFileFlags,
+    onProgress,
+  });
+
+  // What may it take from the host? On a shared runner: the project's own directory and nothing
+  // else. That is the project directory, not the checkout inside it — the checkout is wiped and
+  // cloned again every deploy, so anything bind-mounted from it would lose its data. A stack
+  // that wants a host path for state should use /opt/pushify/apps/<slug>/… (or a named volume).
+  const hostProblem = checkComposeFile(stackYaml, { sharedHost, projectDir });
+  if (hostProblem) throw new Error(`Refusing to deploy: ${hostProblem}`);
+
+  // Which service does the world reach, and on which port?
+  const planned = planCompose(stackYaml, { service: options.service, port: options.port });
+  if ('error' in planned) throw new Error(`Refusing to deploy: ${planned.error}`);
+  const plan = planned.plan;
+  onProgress(`🎯 Serving service "${plan.service}" on container port ${plan.containerPort}`);
+
+  // A stable host port, so the URL and the firewall rule survive redeploys
+  const { port: hostPort, isNew } = await getOrAssignPort(ssh, deploySlug, {
+    range: { min: 5000, max: 5999 },
+  });
+  onProgress(`📌 ${isNew ? 'Assigned' : 'Reusing'} host port ${hostPort} → ${plan.service}:${plan.containerPort}`);
+
   // What is deployed is a rewritten copy of their file, beside it so relative `build:` contexts
   // still resolve: the public service on the host port nginx proxies, every other service
   // publishing nothing. An override file cannot do this — compose appends to `ports:` instead of
   // replacing it, so the original mapping would survive.
-  const rendered = renderDeployableCompose(composeYaml, plan, {
+  const rendered = renderDeployableCompose(stackYaml, plan, {
     hostPort,
     bindAddress: sharedHost ? '127.0.0.1' : undefined,
   });
@@ -270,6 +284,55 @@ export async function deployComposeFromRepo(
     ...(inputsHash && images ? { composeInputsHash: inputsHash, composeImages: images } : {}),
   };
   return { success: true, deploymentUrl, containerPort: hostPort, buildMetadata };
+}
+
+/**
+ * The compose file as one document: the customer's own when it includes nothing, otherwise the
+ * whole include tree merged by `docker compose config` (after `composeIncludes` has checked every
+ * file it names). The merge runs with the same project name and env files as the deploy, so
+ * resource names and `${VAR}` values are what `up` would have used.
+ */
+async function mergeComposeIncludes(
+  ssh: SSHClient,
+  options: {
+    composeFile: string;
+    composeYaml: string;
+    workDir: string;
+    stackName: string;
+    envFileFlags: string;
+    onProgress: (message: string) => void;
+  }
+): Promise<string> {
+  const { composeFile, composeYaml, workDir, stackName, envFileFlags, onProgress } = options;
+
+  const included = await composeIncludes(composeFile, composeYaml, workDir, {
+    realpath: async (file) => {
+      const result = await ssh.exec(`realpath -m -- ${shSingleQuote(file)}`);
+      const real = result.stdout.trim();
+      return result.code === 0 && real ? real : null;
+    },
+    read: async (file) => {
+      const result = await ssh.exec(`cat -- ${shSingleQuote(file)}`);
+      return result.code === 0 ? result.stdout : null;
+    },
+  });
+  if ('error' in included) throw new Error(`Refusing to deploy: ${included.error}`);
+  if (included.files.length === 0) return composeYaml;
+
+  onProgress(
+    `📎 Merging ${included.files.length} included compose file(s): ${included.files
+      .map((file) => path.posix.relative(workDir, file))
+      .join(', ')}`
+  );
+  const merged = await ssh.exec(
+    `cd ${shSingleQuote(path.posix.dirname(composeFile))} && docker compose ${envFileFlags} ` +
+      `-f ${shSingleQuote(composeFile)} -p ${shSingleQuote(stackName)} config`
+  );
+  if (merged.code !== 0) {
+    const output = (merged.stderr.trim() || merged.stdout.trim()).slice(-1200);
+    throw new Error(`Docker Compose could not merge the included compose files:\n${output}`);
+  }
+  return merged.stdout;
 }
 
 /**
